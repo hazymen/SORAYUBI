@@ -1,0 +1,67 @@
+"""MediaPipe HandLandmarker ラッパー."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import cv2
+import mediapipe as mp
+import numpy as np
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+
+
+def _to_float(value, default: float = 1.0) -> float:
+    """None や非数値を default にフォールバックして float 化."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+class HandTracker:
+    """VIDEOモードの HandLandmarker ラッパー."""
+
+    INDEX_TIP_ID = 8
+    INDEX_MCP_ID = 5
+
+    def __init__(self, model_path: Path | str, num_hands: int = 1):
+        self.model_path = Path(model_path)
+        if not self.model_path.exists():
+            raise FileNotFoundError(str(self.model_path))
+        opts = vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=str(self.model_path)),
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=num_hands,
+            min_hand_detection_confidence=0.5,
+            min_hand_presence_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+        self._landmarker = vision.HandLandmarker.create_from_options(opts)
+        self._timestamp_ms = 0
+
+    def detect(self, frame: np.ndarray) -> list[dict[int, tuple[float, ...]]]:
+        """1フレーム分の手を検出.
+
+        Args:
+            frame: BGR画像 (H, W, 3).
+
+        Returns:
+            各手について、landmark_id -> (x, y, z, visibility, presence) の辞書のリスト。
+            検出なしの場合は空リスト。
+        """
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        self._timestamp_ms += 33
+        result = self._landmarker.detect_for_video(mp_image, self._timestamp_ms)
+        hands = []
+        for hand in result.hand_landmarks:
+            landmarks = {
+                idx: (lm.x, lm.y, lm.z)
+                for idx, lm in enumerate(hand)
+            }
+            hands.append(landmarks)
+
+        return hands
+
+    def close(self):
+        self._landmarker.close()

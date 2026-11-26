@@ -1,0 +1,82 @@
+# インカメによる遠方平面指差し判定システム設定
+
+# 複数カメラ設定
+# main.py 実行中に 'c' キーで次のカメラに切り替え可能
+cameras:
+  - id: 0
+    name: "Built-in Camera"
+    width: 1280
+    height: 720
+    fps: 30
+    # 水平視野角(度)。正確な値があれば上書き。
+    horizontal_fov_deg: 60.0
+  - id: 1
+    name: "External Camera"
+    width: 640
+    height: 480
+    fps: 30
+    horizontal_fov_deg: 60.0
+
+# 起動時に使用するカメラのインデックス (cameras リストの0始まり)
+camera_index: 0
+
+# 平面設定
+surface:
+  # 4隅は手動指定のみ（自動検出は行わない）
+  manual_only: true
+
+# 距離閾値
+distances:
+  cursor_enable_cm: 30.0              # 指〜平面距離がこれ以内ならカーソル有効
+  click_on_cm: 10.0                    # この距離以下でクリックON
+  click_off_cm: 10.0                   # この距離以上でクリックOFF
+  calibration_click_on_unit: 0.10     # 実スケール較正前の仮クリック判定: 単位スケール平面距離
+  calibration_cursor_enable_unit: 0.20 # 実スケール較正前の仮カーソル有効: 単位スケール平面距離
+  surface_min_cm: 20.0                # 平面〜カメラ距離の有効範囲下限
+  surface_max_cm: 400.0               # 平面〜カメラ距離の有効範囲上限
+
+# 手の実寸(m)
+hand:
+  # 深度推定の手がかり: 人差し指MCP(5)〜小指MCP(17)の実幅
+  palm_width_m: 0.085
+
+# ポーズ判定
+gesture:
+  # 人差し指の伸び判定閾値 (TIP-MCP距離 / 関節和)
+  straightness_threshold: 0.85
+  # 他指の曲がり判定閾値 (TIP-MCP距離 / 関節和)
+  curl_threshold: 0.60
+  # 連続フレーム数
+  debounce_frames: 3
+
+# ウィンドウサイズ
+windows:
+  camera:
+    width: 1280
+    height: 720
+  screen:
+    width: 640
+    height: 360
+  side:
+    width: 480
+    height: 270
+
+# 平滑化
+smoothing:
+  cursor_alpha: 0.4
+  height_alpha: 0.3
+
+# インタラクション
+interaction:
+  # ドラッグ判定: クリック位置からの正規化座標移動量
+  drag_threshold_norm: 0.03
+
+# キャリブレーション保存ファイル (カメラIDが自動で付加される)
+calibration_path: calibration.json
+
+# 評価実験
+eval:
+  grid_rows: 8
+  grid_cols: 5
+  hold_seconds: 1.5
+  output_dir: eval_output
