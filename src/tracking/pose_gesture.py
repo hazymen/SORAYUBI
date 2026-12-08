@@ -38,8 +38,8 @@ class PoseGestureDetector:
     def __init__(
         self,
         straightness_threshold: float = 0.85,
-        curl_threshold: float = 0.60,
-        thumb_open_ratio: float = 0.70,
+        curl_threshold: float = 0.70,
+        thumb_open_ratio: float = 0.90,
         debounce_frames: int = 3,
     ):
         self.straightness_threshold = straightness_threshold
@@ -48,6 +48,8 @@ class PoseGestureDetector:
         self.debounce_frames = debounce_frames
         self._state = HandPose.NEUTRAL
         self._counter = 0
+        # デバッグ表示用: 直近フレームの判定生値(design.md §9.1)
+        self.last_metrics: dict[str, float] | None = None
 
     @staticmethod
     def _finger_straightness(
@@ -81,15 +83,15 @@ class PoseGestureDetector:
             return 0.0
         return total_length / segment_sum
 
-    def _thumb_open(
+    def _thumb_ratio(
         self,
         landmarks: dict[int, tuple],
         image_width: int,
         image_height: int,
-    ) -> bool:
-        """親指開き判定: 親指先端(4)〜人差し指MCP(5)距離 / 手幅(5〜17) ≥ thumb_open_ratio."""
+    ) -> float | None:
+        """親指の開き比: 親指先端(4)〜人差し指MCP(5)距離 / 手幅(5〜17)."""
         if not all(lid in landmarks for lid in (self.THUMB_TIP_ID, self.INDEX_MCP_ID, self.PINKY_MCP_ID)):
-            return False
+            return None
 
         def px(lid: int):
             lm = landmarks[lid]
@@ -100,9 +102,8 @@ class PoseGestureDetector:
         pinky_mcp = px(self.PINKY_MCP_ID)
         palm_scale = float(np.linalg.norm(index_mcp - pinky_mcp))
         if palm_scale < 1.0:
-            return False
-        ratio = float(np.linalg.norm(thumb_tip - index_mcp)) / palm_scale
-        return ratio >= self.thumb_open_ratio
+            return None
+        return float(np.linalg.norm(thumb_tip - index_mcp)) / palm_scale
 
     def _raw_pose(
         self,
@@ -111,6 +112,7 @@ class PoseGestureDetector:
         image_height: int,
     ) -> HandPose:
         if self.INDEX_TIP_ID not in landmarks or self.INDEX_MCP_ID not in landmarks:
+            self.last_metrics = None
             return HandPose.NEUTRAL
 
         index_ratio = self._finger_straightness(
@@ -125,8 +127,17 @@ class PoseGestureDetector:
         pinky_ratio = self._finger_straightness(
             landmarks, 17, 18, 19, 20, image_width, image_height,
         )
+        thumb_ratio = self._thumb_ratio(landmarks, image_width, image_height)
+        self.last_metrics = {
+            "index": index_ratio,
+            "middle": middle_ratio,
+            "ring": ring_ratio,
+            "pinky": pinky_ratio,
+            "thumb": thumb_ratio if thumb_ratio is not None else 0.0,
+        }
 
-        # 人差し指・中指伸び かつ 薬指・小指曲がり がポーズの前提
+        # 人差し指・中指伸び かつ 薬指・小指曲がり がポーズの前提。
+        # 親指は判定に含めない(添え程度の開きでもクリックポーズ扱い、§7.1)。
         base_pose = (
             index_ratio >= self.straightness_threshold
             and middle_ratio >= self.straightness_threshold
@@ -135,7 +146,8 @@ class PoseGestureDetector:
         )
         if not base_pose:
             return HandPose.NEUTRAL
-        if self._thumb_open(landmarks, image_width, image_height):
+        # 親指を明確に開いた場合のみドラッグポーズ
+        if thumb_ratio is not None and thumb_ratio >= self.thumb_open_ratio:
             return HandPose.DRAG_POSE
         return HandPose.CLICK_POSE
 

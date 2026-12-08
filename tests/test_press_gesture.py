@@ -80,12 +80,25 @@ def test_reference_captured_on_arm():
 
 
 def test_reference_adapts_to_drift():
-    """非押し込み中は基準角が姿勢へ追従し、ドリフト後の絶対角度では誤爆発しない."""
+    """静止時(偏差 ≤ press_off)は基準角が姿勢へ追従し、ドリフト後の絶対角度では誤爆発しない."""
     det = _detector(reference_adapt_rate=1.0)
     det.update(_world(0.0))
     det.update(_world(5.0))                 # 基準が 5° へ追従
     det.update(_world(5.0))                 # 偏差 0
     assert det.update(_world(15.0)) is False  # +10° < 12°
+
+
+def test_reference_not_adapted_in_dead_zone():
+    """press_off〜press_on の帯では基準角を追従しない(ゆっくり押し込みが吸収されない).
+
+    初期実装は帯でも追従していたため、ゆっくり押し込むと基準が追従して
+    押し込みONにならない事象があった。
+    """
+    det = _detector(reference_adapt_rate=1.0)
+    det.update(_world(0.0))
+    det.update(_world(9.0))                  # 偏差 9°(帯内): 基準は凍結
+    assert det.update(_world(9.0)) is False   # 偏差は 9° のまま(追従しない)
+    assert det.update(_world(13.0)) is True   # 12°超えで ON
 
 
 def test_reference_frozen_while_pressed():

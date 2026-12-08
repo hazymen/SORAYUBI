@@ -84,12 +84,14 @@ def draw_tracking_overlay(
     mode_label: str = "",
     virtual_distance_cm: float | None = None,
     press_delta_deg: float | None = None,
+    debug_metrics: dict | None = None,
 ) -> np.ndarray:
     """追跡情報を重畳.
 
     Args:
         pose: デバウンス済みの手ポーズ(§7.1)。
         press_delta_deg: 押し込みの基準角からの偏差(deg)。クリックポーズ中のみ表示。
+        debug_metrics: debug=true 時のポーズ判定生値(各指の直線性・親指開き比)。
         virtual_distance_cm: 仮想平面モード時の平面距離(cm). None なら実在平面モード扱い.
     """
     out = frame.copy()
@@ -152,6 +154,13 @@ def draw_tracking_overlay(
 
     cv2.putText(out, f"FPS: {fps:.1f}", (10, out.shape[0] - 10),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+    if debug_metrics:
+        m = debug_metrics
+        dbg = (f"DBG idx={m.get('index', 0.0):.2f} mid={m.get('middle', 0.0):.2f} "
+               f"rng={m.get('ring', 0.0):.2f} pnk={m.get('pinky', 0.0):.2f} "
+               f"thumb={m.get('thumb', 0.0):.2f}")
+        y = out.shape[0] - 35
+        cv2.putText(out, dbg, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 0), 1)
     return out
 
 

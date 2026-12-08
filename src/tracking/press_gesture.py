@@ -101,8 +101,10 @@ class PressDetector:
                     self._on_counter = 0
             else:
                 self._on_counter = 0
-                if self.reference_adapt_rate > 0.0:
-                    # 非押し込み中は基準角を緩やかに追従(姿勢ドリフト対策)
+                if self.reference_adapt_rate > 0.0 and delta <= self.press_off_deg:
+                    # 基準角の追従は「明確に静止しているとき」に限定する。
+                    # press_off〜press_on の帯で追従すると、ゆっくり押し込んでも
+                    # 基準が追従してしまいONにならない(design.md §7.2)。
                     self._reference_deg = self._wrap_deg(
                         self._reference_deg + self.reference_adapt_rate * delta
                     )

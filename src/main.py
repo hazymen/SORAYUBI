@@ -301,6 +301,7 @@ def main():
     gesture_detector = setup_gesture_detector(config)
     press_detector = setup_press_detector(config)
     interaction_detector = setup_interaction_detector(config, unit_mode=not calibration.is_ready)
+    debug_enabled = bool(config.get("debug", False))
 
     cursor_smoother = EMASmoother(alpha=config["smoothing"]["cursor_alpha"])
     distance_smoother = ScalarEMA(alpha=config["smoothing"]["height_alpha"])
@@ -475,23 +476,25 @@ def main():
             )
 
         if landmarks is not None:
+            # ポーズ・押し込み判定は距離推定の成功に依存させない(推定が
+            # 一時的に失敗してもポーズ状態と押し込み基準角を保持する)。
+            pose = gesture_detector.detect(landmarks, width, height)
+            if pose == HandPose.CLICK_POSE:
+                pressed = press_detector.update(world_landmarks)
+                press_delta_deg = press_detector.delta_deg
+            else:
+                press_detector.reset()
+
             estimation = estimator.estimate(landmarks, width, height)
             if estimation is not None:
-                pose = gesture_detector.detect(landmarks, width, height)
                 smoothed_cursor = cursor_smoother.update(estimation["cursor_norm"])
                 cursor_norm = (float(smoothed_cursor[0]), float(smoothed_cursor[1]))
                 smoothed_dist = distance_smoother.update(estimation["distance_plane_m"])
                 distance_plane = smoothed_dist
                 # カーソル表示ゲート(仮想平面モードは「平面の奥側の距離」基準)。判定自体は距離非依存。
                 cursor_enabled = interaction_detector.is_cursor_enabled(distance_plane)
-                # 押し込み検出はクリックポーズ中のみ動作し、それ以外では基準角をリセット
-                if pose == HandPose.CLICK_POSE:
-                    pressed = press_detector.update(world_landmarks)
-                    press_delta_deg = press_detector.delta_deg
-                else:
-                    press_detector.reset()
 
-        # 手消失時は pose=None で即 IDLE。estimation 失敗時は NEUTRAL 扱いで解除。
+        # 手消失時は pose=None で即 IDLE。推定失敗してもポーズ状態は維持される。
         state = interaction_detector.update(
             pose if landmarks is not None else None, pressed, cursor_norm,
         )
@@ -577,10 +580,12 @@ def main():
 
         hint_text = ""
         if not virtual_mode and not calibration.is_ready:
-            if estimation is None:
+            if landmarks is None:
                 hint_text = "Show hand to calibrate"
             elif pose != HandPose.CLICK_POSE:
                 hint_text = "CLICK POSE: extend index+middle, curl others"
+            elif estimation is None:
+                hint_text = "Adjust hand pose (depth estimation failed)"
             elif state != InteractionState.CLICK:
                 hint_text = "Near surface, push hand forward to calibrate"
 
@@ -592,6 +597,7 @@ def main():
             mode_label="VIRTUAL PLANE" if virtual_mode else "SURFACE",
             virtual_distance_cm=virtual_distance_cm if virtual_mode else None,
             press_delta_deg=press_delta_deg,
+            debug_metrics=gesture_detector.last_metrics if debug_enabled else None,
         )
         # カーソル表示: 非操作中(IDLE/ARMED)は距離ゲート準拠、操作中(CLICK/DRAG)は
         # ポーズベースのため距離に係わらず常時表示。CLICK中は押し込み開始位置で固定(§2)。

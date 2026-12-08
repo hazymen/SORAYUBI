@@ -55,10 +55,11 @@ gesture:
   # 人差し指・中指の伸び判定閾値 (TIP-MCP距離 / 関節和)
   straightness_threshold: 0.85
   # 薬指・小指の曲がり判定閾値 (TIP-MCP距離 / 関節和)
-  curl_threshold: 0.60
+  curl_threshold: 0.70
   # 親指開き判定: 親指先端(4)〜人差し指MCP(5)距離 / 手幅(5〜17)
-  # これ以上でドラッグポーズ、未満でクリックポーズ
-  thumb_open_ratio: 0.70
+  # これ以上でドラッグポーズ。クリックポーズは親指の状態を判定に含めない
+  # (添え程度の開きでもクリックポーズ扱い)。0.6〜0.7はドラッグ判定には低すぎる
+  thumb_open_ratio: 0.90
   # ポーズ確定デバウンス(新ポーズ連続フレーム数)
   debounce_frames: 3
   # 押し込み判定(クリックポーズ中の手の前後傾き=ピッチ角)
@@ -72,7 +73,7 @@ gesture:
   press_release_debounce_frames: 5
   # ピッチ角偏差のEMA平滑化係数
   pitch_alpha: 0.3
-  # 非押し込み中の基準角の追従率(姿勢ドリフト対策。0.0で無効)
+  # 非押し込み中かつ偏差が press_off_deg 以下(静止時)のみ基準角を追従(0.0で無効)
   press_reference_adapt_rate: 0.05
 
 # ウィンドウサイズ
@@ -123,6 +124,9 @@ virtual_plane:
   # Z/キー調整した距離の自動保存先(config.yaml は書き換えない)。
   # Z 較正のタッチ参照(平面距離・手幅px)も同じファイルに保存される。
   state_path: virtual_plane.json
+
+# デバッグ表示 (Camera View にポーズ判定の生値を表示)
+debug: false
 
 # キャリブレーション保存ファイル (カメラIDが自動で付加される)
 calibration_path: calibration.json

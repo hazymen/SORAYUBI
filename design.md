@@ -196,23 +196,30 @@ palm_width/focal/FOV仮定の誤差に依存しない。`touch_distance_m` は�
 ### 7.1 ポーズ判定（pose_gesture.py）
 
 - 指ごとの直線性 ratio = `|TIP−MCP| / (|MCP−PIP|+|PIP−DIP|+|DIP−TIP|)`（画像ピクセル座標で計算）
-- 親指の開閉 = 親指先端(4)〜人差し指MCP(5)の画素距離 / 手幅(5〜17の画素距離) ≥ `thumb_open_ratio` で「開き」
+- 親指の開き比 = 親指先端(4)〜人差し指MCP(5)の画素距離 / 手幅(5〜17の画素距離)
 - **CLICK_POSE**: 人差し指(5-6-7-8)・中指(9-10-11-12)の ratio ≥ `straightness_threshold`(0.85)
-  かつ 薬指(13-16)・小指(17-20)の ratio ≤ `curl_threshold`(0.60) かつ 親指が閉じている
-- **DRAG_POSE**: CLICK_POSE と同じ指条件で親指だけ開いている
+  かつ 薬指(13-16)・小指(17-20)の ratio ≤ `curl_threshold`(0.70)。
+  **親指は判定に含めない** — 親指を添えた程度の自然なクリックポーズ(開き比 0.7〜0.8程度)を
+  ドラッグと誤判定して ARMED に入れない事象の対策。親指の状態はクリック操作に影響しない
+- **DRAG_POSE**: CLICK_POSE と同じ指条件で、親指の開き比 ≥ `thumb_open_ratio`(0.90) —
+  親指を明確に開いた場合のみ。添え程度の開き(0.7〜0.8程度)はクリックポーズのまま
 - **NEUTRAL**: それ以外（握り・パー等）。ランドマーク欠損時も NEUTRAL
 - デバウンス: 生ポーズが現在の確定ポーズと異なるフレームを連続 `debounce_frames` 数えて
   確定ポーズを切り替える（途切れたらカウントリセット）。
 - 距離比ベースのため手の向き・距離に頑健。スケール不要。
+- 判定生値(各指の直線性・親指開き比)は `debug: true` で Camera View に表示する（§9.1）。
 
 ### 7.2 押し込み検出（press_gesture.py）
 
-- world landmarks（MediaPipe の手中心原点・メートル座標）からピッチ角を算出:
-  `θ = atan2(dz, −dy)`（dz, dy = 中指MCP(9)−手首(0)の各成分）。
+- world landmarks（MediaPipe の手中心原点・メートル座標、像面に平行な軸系）から
+  ピッチ角を算出: `θ = atan2(dz, −dy)`（dz, dy = 中指MCP(9)−手首(0)の各成分）。
   手面が像面に平行で手指が上向きのとき θ=0、手首を支点に手指を奥へ傾けると θ が増える。
 - 基準角 θ_ref は CLICK_POSE 確立後の最初の有効サンプルで取得。
-  非押し込み中かつ偏差が `press_on_deg` 未満の間は θ_ref を緩やかに追従更新
-  （`press_reference_adapt_rate`/フレーム、姿勢ドリフト対策）。押し込み中は凍結。
+  **偏差が `press_off_deg` 以下（明確に静止）のときのみ** θ_ref を緩やかに追従更新
+  （`press_reference_adapt_rate`/フレーム、姿勢ドリフト対策）。
+  押し込み中、および press_off〜press_on の帯では凍結する。
+  帯でも追従すると、ゆっくり押し込んでも基準が追従してONにならないため
+  （初期実装で発生した不具合）、静止時限定としている。
 - 偏差 `Δθ = wrap(θ − θ_ref)`（±180°折り返し補正）を `pitch_alpha` の EMA で平滑化し、
   ヒステリシス+デバウンスで判定:
   - 押し込みON: Δθ ≥ `press_on_deg`(12°) が `press_debounce_frames`(3) 継続
@@ -259,7 +266,7 @@ ARMED  → IDLE  : pose == NEUTRAL
 
 | ウィンドウ | 既定サイズ | 内容 |
 |---|---|---|
-| Camera View | 1280×720 | 平面4隅枠（スケール未確定はオレンジ/確定は黄）、手骨格、指先マーカー、状態\|ポーズ(NEUTRAL/CLICK POSE/DRAG POSE)、押し込み角push(deg)、d_cam/d_plane(生)/d_plane(平滑化)/hand_width_px(生+フィルタ後)、Surface dist、FPS、較正ガイド（hint_text） |
+| Camera View | 1280×720 | 平面4隅枠（スケール未確定はオレンジ/確定は黄）、手骨格、指先マーカー、状態\|ポーズ(NEUTRAL/CLICK POSE/DRAG POSE)、押し込み角push(deg)、d_cam/d_plane(生)/d_plane(平滑化)/hand_width_px(生+フィルタ後)、Surface dist、FPS、較正ガイド（hint_text）。`debug: true` 時はポーズ判定生値(idx/mid/rng/pnk/thumb の直線性・開き比)を追加表示 |
 | Screen View | 640×360 | 平面矩形、カーソル（CLICK/DRAGで赤・波紋、DRAG軌跡、ホバー時は影オフセット、CLICK中は押し込み開始位置に固定表示）、状態・座標・FPS表示 |
 | Side View | 480×270 | 平面に対する指の高さの側面図（max 15cm表示） |
 
@@ -289,15 +296,16 @@ hand:
   min_width_ratio: 0.012 # 手幅が画像幅のこれ未満なら深度推定を拒否
 gesture:
   straightness_threshold: 0.85  # 人差し指・中指の伸び判定
-  curl_threshold: 0.60          # 薬指・小指の曲がり判定
-  thumb_open_ratio: 0.70        # 親指開き判定(親指先端4〜人差し指MCP5距離/手幅5〜17)
+  curl_threshold: 0.70          # 薬指・小指の曲がり判定
+  thumb_open_ratio: 0.90        # 親指開き判定(親指先端4〜人差し指MCP5距離/手幅5〜17)。
+                                # これ以上でDRAG_POSE。CLICK_POSEは親指を判定に含めない
   debounce_frames: 3            # ポーズ確定デバウンス
   press_on_deg: 12.0            # 押し込みON角度(基準から奥へこの角度以上傾ける)
   press_off_deg: 6.0            # 押し込みOFF角度(この角度以下へ戻す)
   press_debounce_frames: 3      # 押し込みONデバウンス
   press_release_debounce_frames: 5 # 押し込み解除デバウンス
   pitch_alpha: 0.3              # ピッチ角偏差のEMA平滑化係数
-  press_reference_adapt_rate: 0.05 # 非押し込み中の基準角追従率(0.0=無効)
+  press_reference_adapt_rate: 0.05 # 静止時(偏差≤press_off)のみの基準角追従率(0.0=無効)
 windows:              # camera / screen / side の width, height
 smoothing:
   cursor_alpha: 0.4    # カーソルEMA
@@ -314,6 +322,7 @@ virtual_plane:                     # 仮想平面モード（§15）
   cursor_enable_cm: 13.0           # 平面の奥この距離以内でカーソル表示
   state_path: virtual_plane.json   # 調整済み距離・Z較正タッチ参照の自動保存先
 calibration_path: calibration.json  # stemに_camera{id}が付加される
+debug: false                        # trueでCamera Viewにポーズ判定生値を表示
 eval:
   grid_rows: 8, grid_cols: 5, hold_seconds: 1.5, output_dir: eval_output
 ```
@@ -370,7 +379,7 @@ interaction_detector.update(pose, pressed, cursor_norm) →
 幾何APIラウンドトリップ, Webカメラ）。コマンド:
 `.\.venv\Scripts\python.exe scripts\verify_env.py`
 
-### 12.2 単体テスト（tests/、全67件、カメラ不要の合成データで完結）
+### 12.2 単体テスト（tests/、全70件、カメラ不要の合成データで完結）
 
 | ファイル | 範囲 |
 |---|---|
