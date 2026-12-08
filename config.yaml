@@ -27,27 +27,53 @@ surface:
 
 # 距離閾値
 distances:
-  cursor_enable_cm: 30.0              # 指〜平面距離がこれ以内ならカーソル有効
-  click_on_cm: 10.0                    # この距離以下でクリックON
-  click_off_cm: 10.0                   # この距離以上でクリックOFF
-  calibration_click_on_unit: 0.10     # 実スケール較正前の仮クリック判定: 単位スケール平面距離
-  calibration_cursor_enable_unit: 0.20 # 実スケール較正前の仮カーソル有効: 単位スケール平面距離
+  cursor_enable_cm: 14.0              # 指〜平面距離がこれ以内ならカーソル表示(表示ゲートのみで判定は距離非依存)
+  calibration_touch_proximity_unit: 0.08 # 実スケール較正前の押し込み較正有効近接: 単位スケール平面距離
+  calibration_cursor_enable_unit: 0.20 # 実スケール較正前の仮カーソル表示ゲート: 単位スケール平面距離
+  # カメラから平面までの垂線距離を実測して直接スケール設定する場合に指定(cm)。
+  # 未指定(0)の場合は指タッチ較正が使用される。
+  measured_surface_distance_cm: 0.0
   surface_min_cm: 20.0                # 平面〜カメラ距離の有効範囲下限
   surface_max_cm: 400.0               # 平面〜カメラ距離の有効範囲上限
+  # 指先深度(絶対深度推定)のクランプ範囲。手幅推定の暴発による
+  # 異常な距離表示(数十m等)を防ぐ。仮想平面モードや較正前の深度に適用。
+  depth_min_cm: 5.0
+  depth_max_cm: 300.0
 
-# 手の実寸(m)
+# 手の実寸
 hand:
   # 深度推定の手がかり: 人差し指MCP(5)〜小指MCP(17)の実幅
+  # メジャーで測った値を cm で指定（例: 8.5）。未指定の場合は palm_width_m を使用。
+  palm_width_cm: 8.5
   palm_width_m: 0.085
+  # 手幅ピクセルが画像幅のこの割合未満なら深度推定を諦める
+  # (手が遠すぎる/エッジオンで潰れた際の異常深度を防止)
+  min_width_ratio: 0.012
 
 # ポーズ判定
 gesture:
-  # 人差し指の伸び判定閾値 (TIP-MCP距離 / 関節和)
+  # 人差し指・中指の伸び判定閾値 (TIP-MCP距離 / 関節和)
   straightness_threshold: 0.85
-  # 他指の曲がり判定閾値 (TIP-MCP距離 / 関節和)
+  # 薬指・小指の曲がり判定閾値 (TIP-MCP距離 / 関節和)
   curl_threshold: 0.60
-  # 連続フレーム数
+  # 親指開き判定: 親指先端(4)〜人差し指MCP(5)距離 / 手幅(5〜17)
+  # これ以上でドラッグポーズ、未満でクリックポーズ
+  thumb_open_ratio: 0.70
+  # ポーズ確定デバウンス(新ポーズ連続フレーム数)
   debounce_frames: 3
+  # 押し込み判定(クリックポーズ中の手の前後傾き=ピッチ角)
+  # 押し込みON: 基準角からこの角度以上奥へ傾ける
+  press_on_deg: 12.0
+  # 押し込みOFF: この角度以下へ戻すとクリック解除
+  press_off_deg: 6.0
+  # 押し込みONの連続フレーム数
+  press_debounce_frames: 3
+  # 押し込み解除の連続フレーム数
+  press_release_debounce_frames: 5
+  # ピッチ角偏差のEMA平滑化係数
+  pitch_alpha: 0.3
+  # 非押し込み中の基準角の追従率(姿勢ドリフト対策。0.0で無効)
+  press_reference_adapt_rate: 0.05
 
 # ウィンドウサイズ
 windows:
@@ -65,11 +91,38 @@ windows:
 smoothing:
   cursor_alpha: 0.4
   height_alpha: 0.3
+  # 手幅（深度手がかり）の平滑化方式: "none" / "ema" / "median"
+  width_filter: "median"
+  # median フィルタの窓幅（フレーム数）。大きいほど安定するが遅延が増える。
+  width_window: 7
+  # 外れ値除去: 過去の中央値から何割以上変化したら無視するか。0.0 で無効。
+  width_outlier_ratio: 0.20
+  # EMA を使う場合の平滑化係数（width_filter: "ema" のとき使用）
+  width_alpha: 0.3
 
 # インタラクション
-interaction:
-  # ドラッグ判定: クリック位置からの正規化座標移動量
-  drag_threshold_norm: 0.03
+# クリック・ドラッグ判定は gesture.* (ポーズ+押し込み) に集約され、
+# しきい値はここに存在しない(design.md §8)。
+
+# 仮想平面(空中平面)モード
+# 'v' キーで実在平面モードと切替。カメラ光軸に垂直な仮想平面を指定距離に配置する。
+# 位置関係は「カメラ → 仮想平面 → 手」となり、手がカメラに近づくほど平面に
+# 近づく判定となる。Z キーで手の現在距離を平面距離に設定できる
+# (実在平面モードの Z 較正値と別に、モードごとに state_path へ自動保存)。
+# クリック・ドラッグ判定はポーズ+押し込みで実在平面モードと完全共通。
+virtual_plane:
+  # デフォルトの仮想平面までの距離(cm)。カメラからの絶対距離で指定。
+  # Z/キー調整した距離は state_path のファイルに自動保存され、次回起動時に引き継がれる。
+  distance_cm: 50
+  # Z/キー調整の範囲と1ステップの変化量(cm)
+  min_cm: 20.0
+  max_cm: 200.0
+  step_cm: 5.0
+  # カーソル表示ゲート: 平面の奥この距離以内に手が近づくとカーソル表示。
+  cursor_enable_cm: 13.0
+  # Z/キー調整した距離の自動保存先(config.yaml は書き換えない)。
+  # Z 較正のタッチ参照(平面距離・手幅px)も同じファイルに保存される。
+  state_path: virtual_plane.json
 
 # キャリブレーション保存ファイル (カメラIDが自動で付加される)
 calibration_path: calibration.json

@@ -30,6 +30,7 @@ class ScreenView:
         state: InteractionState,
         distance_plane_m: float | None,
         fps: float,
+        mode_label: str = "",
     ) -> np.ndarray:
         """平面ビュー画像を生成."""
         canvas = np.zeros((self.height, self.width, 3), dtype=np.uint8)
@@ -73,7 +74,8 @@ class ScreenView:
 
         state_text = state.name
         d_text = f"d_plane={distance_plane_m*100:.1f}cm" if distance_plane_m is not None else "d_plane=--"
-        cv2.putText(canvas, f"{state_text} | {d_text}", (15, 30),
+        title = f"{mode_label} | " if mode_label else ""
+        cv2.putText(canvas, f"{title}{state_text} | {d_text}", (15, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         if cursor_norm is not None:
             cv2.putText(canvas, f"x={cursor_norm[0]:.3f} y={cursor_norm[1]:.3f}", (15, 55),

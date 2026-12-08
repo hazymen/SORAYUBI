@@ -39,29 +39,32 @@ class HandTracker:
         self._landmarker = vision.HandLandmarker.create_from_options(opts)
         self._timestamp_ms = 0
 
-    def detect(self, frame: np.ndarray) -> list[dict[int, tuple[float, ...]]]:
+    def detect(self, frame: np.ndarray) -> tuple[list[dict[int, tuple]], list[dict[int, tuple]]]:
         """1フレーム分の手を検出.
 
         Args:
             frame: BGR画像 (H, W, 3).
 
         Returns:
-            各手について、landmark_id -> (x, y, z, visibility, presence) の辞書のリスト。
+            (hands, hands_world) のタプル。
+            hands: 各手の landmark_id -> (x, y, z) の辞書のリスト（画像正規化座標）。
+            hands_world: 各手の landmark_id -> (x, y, z) の辞書のリスト
+              （手中心原点・メートルの world 座標。押し込み検出 §7.2 で使用）。
             検出なしの場合は空リスト。
         """
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         self._timestamp_ms += 33
         result = self._landmarker.detect_for_video(mp_image, self._timestamp_ms)
-        hands = []
-        for hand in result.hand_landmarks:
-            landmarks = {
-                idx: (lm.x, lm.y, lm.z)
-                for idx, lm in enumerate(hand)
-            }
-            hands.append(landmarks)
-
-        return hands
+        hands = [
+            {idx: (lm.x, lm.y, lm.z) for idx, lm in enumerate(hand)}
+            for hand in result.hand_landmarks
+        ]
+        hands_world = [
+            {idx: (lm.x, lm.y, lm.z) for idx, lm in enumerate(hand)}
+            for hand in result.hand_world_landmarks
+        ]
+        return hands, hands_world
 
     def close(self):
         self._landmarker.close()

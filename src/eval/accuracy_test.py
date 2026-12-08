@@ -20,7 +20,8 @@ from src.interaction.interaction_detector import InteractionDetector, Interactio
 from src.interaction.smoother import EMASmoother, ScalarEMA
 from src.tracking.finger_3d import Finger3DEstimator
 from src.tracking.hand_tracker import HandTracker
-from src.tracking.pose_gesture import PoseGestureDetector
+from src.tracking.pose_gesture import HandPose, PoseGestureDetector
+from src.tracking.press_gesture import PressDetector
 from src.ui.screen_view import ScreenView
 
 
@@ -51,21 +52,35 @@ def run_accuracy_test():
 
     model_path = ROOT / "models" / "hand_landmarker.task"
     tracker = HandTracker(model_path)
+    hand_cfg = config["hand"]
+    palm_width_m = hand_cfg.get("palm_width_cm", hand_cfg["palm_width_m"] * 100.0) / 100.0
+    smoothing_cfg = config.get("smoothing", {})
     estimator = Finger3DEstimator(
         calibration,
-        palm_width_m=config["hand"]["palm_width_m"],
+        palm_width_m=palm_width_m,
         use_average_focal=True,
+        width_alpha=smoothing_cfg.get("width_alpha", 0.3),
+        width_filter=smoothing_cfg.get("width_filter", "median"),
+        width_window=smoothing_cfg.get("width_window", 7),
+        width_outlier_ratio=smoothing_cfg.get("width_outlier_ratio", 0.20),
     )
     gesture_detector = PoseGestureDetector(
         straightness_threshold=config["gesture"]["straightness_threshold"],
         curl_threshold=config["gesture"]["curl_threshold"],
+        thumb_open_ratio=config["gesture"].get("thumb_open_ratio", 0.70),
         debounce_frames=config["gesture"]["debounce_frames"],
     )
+    press_detector = PressDetector(
+        press_on_deg=config["gesture"].get("press_on_deg", 12.0),
+        press_off_deg=config["gesture"].get("press_off_deg", 6.0),
+        press_debounce_frames=config["gesture"].get("press_debounce_frames", 3),
+        release_debounce_frames=config["gesture"].get("press_release_debounce_frames", 5),
+        pitch_alpha=config["gesture"].get("pitch_alpha", 0.3),
+        reference_adapt_rate=config["gesture"].get("press_reference_adapt_rate", 0.05),
+    )
+    # 判定はポーズ+押し込み(距離非依存)。距離はカーソル表示ゲートのみ。
     interaction_detector = InteractionDetector(
         cursor_enable_m=config["distances"]["cursor_enable_cm"] / 100.0,
-        click_on_m=config["distances"]["click_on_cm"] / 100.0,
-        click_off_m=config["distances"]["click_off_cm"] / 100.0,
-        debounce_frames=config["gesture"]["debounce_frames"],
     )
     cursor_smoother = EMASmoother(alpha=config["smoothing"]["cursor_alpha"])
     distance_smoother = ScalarEMA(alpha=config["smoothing"]["height_alpha"])
@@ -109,18 +124,23 @@ def run_accuracy_test():
             ok, frame = cap.read()
             if not ok:
                 continue
-            hands = tracker.detect(frame)
+            hands, hands_world = tracker.detect(frame)
             if hands:
                 landmarks = hands[0]
+                world_landmarks = hands_world[0] if hands_world else None
                 est = estimator.estimate(landmarks, int(cap.get(3)), int(cap.get(4)))
                 if est is not None:
-                    pointing = gesture_detector.detect(landmarks, int(cap.get(3)), int(cap.get(4)))
+                    pose = gesture_detector.detect(landmarks, int(cap.get(3)), int(cap.get(4)))
+                    pressed = False
+                    if pose == HandPose.CLICK_POSE:
+                        pressed = press_detector.update(world_landmarks)
+                    else:
+                        press_detector.reset()
                     smoothed_cursor = cursor_smoother.update(est["cursor_norm"])
                     smoothed_dist = distance_smoother.update(est["distance_plane_m"])
                     state = interaction_detector.update(
-                        smoothed_dist <= config["distances"]["cursor_enable_cm"] / 100.0,
-                        pointing,
-                        smoothed_dist,
+                        pose,
+                        pressed,
                         (float(smoothed_cursor[0]), float(smoothed_cursor[1])),
                     )
                     samples.append({
