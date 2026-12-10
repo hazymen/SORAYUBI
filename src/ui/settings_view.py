@@ -1,20 +1,22 @@
-"""設定ウィンドウUI (design.md §9).
+"""設定ウィンドウUI (Tkinter版, design.md §9).
 
-カメラ映像+判定範囲表示、ポインティング位置表示、操作ボタン列を
-1枚のキャンバスに合成する. 日本語表示は PIL の TTF レンダリングを使用する
-(cv2.putText は ASCII のみ対応のため).
+OpenCV HighGUI の代わりに Tk を使用する。理由:
+- ウィンドウがプロセス内で完結し、別プロセス(host)やブローカーが関与しない
+- 最小化(iconify)・終了(X ボタン)・日本語表示がネイティブに扱える
+- 実ボタン・実座標系のためマウス処理の再入問題がない
+
+UI更新はすべてメイン(Tk)スレッドで行う。撮像・検出はワーカースレッドが
+スナップショットを公開し、after() ドリブンのティックで消費する(§11.2).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageTk
+import tkinter as tk
 
-# ウィンドウタイトルは ASCII のみ。OpenCV HighGUI(Windows) はタイトルを ANSI 扱いするため
-# 日本語タイトルは文字化けし、終了監視の FindWindowW でも一致しなくなる。
 WINDOW_TITLE = "SORAYUBI Settings"
 
 MARGIN = 8
@@ -24,187 +26,191 @@ RIGHT_COL_WIDTH = 312
 
 CAMERA_AREA = (MARGIN, MARGIN, WINDOW_WIDTH - RIGHT_COL_WIDTH - 3 * MARGIN, 531)
 SCREEN_AREA = (WINDOW_WIDTH - RIGHT_COL_WIDTH - MARGIN, MARGIN, RIGHT_COL_WIDTH, 175)
-STATUS_AREA = (WINDOW_WIDTH - RIGHT_COL_WIDTH - MARGIN, MARGIN + SCREEN_AREA[3] + 8,
-               RIGHT_COL_WIDTH, CAMERA_AREA[3] - SCREEN_AREA[3] - 16)
 BAR_AREA = (MARGIN, MARGIN + CAMERA_AREA[3] + MARGIN, WINDOW_WIDTH - 2 * MARGIN, BAR_HEIGHT)
 WINDOW_HEIGHT = BAR_AREA[1] + BAR_HEIGHT + MARGIN
 
-_FONT_CANDIDATES = [
-    "C:/Windows/Fonts/meiryo.ttc",
-    "C:/Windows/Fonts/YuGothR.ttc",
-    "C:/Windows/Fonts/msgothic.ttc",
-]
+
+class CameraMapper:
+    """カメラ映像のアスペクト比維持配置と座標変換(純粋計算・テスト可能)."""
+
+    def __init__(self, area_w: int, area_h: int, cam_w: int, cam_h: int):
+        self.area_w = area_w
+        self.area_h = area_h
+        self.cam_w = cam_w
+        self.cam_h = cam_h
+        self.scale = min(area_w / cam_w, area_h / cam_h)
+        self.dw = int(cam_w * self.scale)
+        self.dh = int(cam_h * self.scale)
+        self.dx = (area_w - self.dw) // 2
+        self.dy = (area_h - self.dh) // 2
+
+    def to_camera(self, mx: int, my: int) -> tuple[float, float] | None:
+        """ウィジェット座標 -> カメラ映像の元解像度座標. 映像領域外は None."""
+        if not (self.dx <= mx < self.dx + self.dw):
+            return None
+        if not (self.dy <= my < self.dy + self.dh):
+            return None
+        return ((mx - self.dx) / self.scale, (my - self.dy) / self.scale)
+
+    def to_display(self, u: float, v: float) -> tuple[float, float]:
+        """カメラ映像の元解像度座標 -> ウィジェット座標."""
+        return (self.dx + u * self.scale, self.dy + v * self.scale)
 
 
 @dataclass
-class Button:
-    """オンスクリーンボタン."""
+class ButtonDef:
+    """ボタンの状態定義(描画は Tk 側が行う)."""
 
     id: str
     label: str
-    rect: tuple[int, int, int, int]  # x, y, w, h
     enabled: bool = True
-    color: tuple = (70, 70, 70)      # BGR
-    text_color: tuple = (255, 255, 255)
-
-    def contains(self, x: int, y: int) -> bool:
-        bx, by, bw, bh = self.rect
-        return bx <= x < bx + bw and by <= y < by + bh
+    danger: bool = False   # 操作停止(赤)スタイル
 
 
-class SettingsView:
-    """設定ウィンドウの描画と入力座標変換."""
+def build_button_defs(
+    operating: bool,
+    calib_mode: bool,
+    corners_len: int,
+    can_start: bool,
+) -> list[ButtonDef]:
+    """現在の状態に応じたボタン列を返す(純粋関数・テスト可能)."""
+    if calib_mode:
+        return [
+            ButtonDef("calib_confirm", "確定", enabled=corners_len == 4),
+            ButtonDef("calib_clear", "クリア"),
+            ButtonDef("calib_cancel", "キャンセル"),
+        ]
+    return [
+        ButtonDef("calib", "判定範囲指定", enabled=not operating),
+        ButtonDef("start_stop", "操作停止" if operating else "操作開始",
+                  enabled=operating or can_start, danger=operating),
+        ButtonDef("camera", "カメラ切替", enabled=not operating),
+    ]
 
-    def __init__(self, camera_size: tuple[int, int], screen_size: tuple[int, int]):
-        self.camera_size = camera_size
-        self.screen_size = screen_size
-        self.width = WINDOW_WIDTH
-        self.height = WINDOW_HEIGHT
-        self._fonts: dict[int, ImageFont.FreeTypeFont | None] = {}
-        self._font_path = self._find_font()
-        # カメラ映像のアスペクト比維持スケールと表示原点
-        fw, fh = camera_size
-        ax, ay, aw, ah = CAMERA_AREA
-        scale = min(aw / fw, ah / fh)
-        self._cam_scale = scale
-        self._cam_dw = int(fw * scale)
-        self._cam_dh = int(fh * scale)
-        self._cam_dx = ax + (aw - self._cam_dw) // 2
-        self._cam_dy = ay + (ah - self._cam_dh) // 2
 
-    @staticmethod
-    def _find_font() -> str | None:
-        for path in _FONT_CANDIDATES:
-            try:
-                if Path(path).exists():
-                    return path
-            except OSError:
-                continue
-        return None
+class SettingsWindow:
+    """設定ウィンドウ(カメラ映像+判定範囲、ポインティング位置、ボタン列)."""
 
-    def _font(self, size: int):
-        if size not in self._fonts:
-            if self._font_path is None:
-                self._fonts[size] = None
-            else:
-                self._fonts[size] = ImageFont.truetype(self._font_path, size)
-        return self._fonts[size]
-
-    def to_camera_coords(self, mx: int, my: int) -> tuple[float, float] | None:
-        """設定ウィンドウ座標 -> カメラ映像の元解像度座標. 映像領域外は None."""
-        if not (self._cam_dx <= mx < self._cam_dx + self._cam_dw):
-            return None
-        if not (self._cam_dy <= my < self._cam_dy + self._cam_dh):
-            return None
-        u = (mx - self._cam_dx) / self._cam_scale
-        v = (my - self._cam_dy) / self._cam_scale
-        return (u, v)
-
-    def to_display_coords(self, u: float, v: float) -> tuple[int, int]:
-        """カメラ映像の元解像度座標 -> 設定ウィンドウ座標."""
-        return (int(self._cam_dx + u * self._cam_scale), int(self._cam_dy + v * self._cam_scale))
-
-    @staticmethod
-    def hit_test(x: int, y: int, buttons: list[Button]) -> Button | None:
-        """クリック座標がヒットした有効ボタンを返す."""
-        for btn in buttons:
-            if btn.enabled and btn.contains(x, y):
-                return btn
-        return None
-
-    def render(
+    def __init__(
         self,
-        camera_frame: np.ndarray,
-        screen_canvas: np.ndarray,
-        status_lines: list[tuple[str, tuple]] | None = None,
-        buttons: list[Button] | None = None,
-        corner_points: list[tuple[float, float]] | None = None,
-    ) -> np.ndarray:
-        """1フレーム分の設定ウィンドウ画像を合成.
+        camera_size: tuple[int, int],
+        screen_size: tuple[int, int],
+        on_button,
+        on_camera_click,
+        on_close,
+    ):
+        self.on_button = on_button            # (button_id) -> None
+        self.on_camera_click = on_camera_click  # (u, v) -> None (カメラ座標)
+        self.on_close = on_close
 
-        Args:
-            camera_frame: 重畳済みカメラ映像(元解像度).
-            screen_canvas: ScreenView 画像.
-            status_lines: 状態表示 [(テキスト, BGR色)].
-            buttons: ボタン列.
-            corner_points: 4隅指定モード中のクリック済み隅(カメラ画素座標).
-        """
-        canvas = np.full((self.height, self.width, 3), (28, 28, 28), dtype=np.uint8)
-        texts: list[tuple[int, int, str, int, tuple]] = []
+        self.mapper = CameraMapper(CAMERA_AREA[2], CAMERA_AREA[3], camera_size[0], camera_size[1])
+        self._photo_cam: ImageTk.PhotoImage | None = None
+        self._photo_screen: ImageTk.PhotoImage | None = None
+        self._last_button_key: tuple | None = None
 
-        # カメラ映像(アスペクト比維持で配置)
-        disp = cv2.resize(camera_frame, (self._cam_dw, self._cam_dh))
-        canvas[self._cam_dy:self._cam_dy + self._cam_dh,
-               self._cam_dx:self._cam_dx + self._cam_dw] = disp
+        self.root = tk.Tk()
+        self.root.title(WINDOW_TITLE)
+        self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
+        self.root.resizable(False, False)
+        self.root.configure(bg="#1c1c1c")
+        self.root.protocol("WM_DELETE_WINDOW", on_close)
+
         ax, ay, aw, ah = CAMERA_AREA
-        cv2.rectangle(canvas, (ax, ay), (ax + aw - 1, ay + ah - 1), (90, 90, 90), 1)
+        self.camera_canvas = tk.Canvas(self.root, width=aw, height=ah,
+                                       bg="#0a0a0a", highlightthickness=1,
+                                       highlightbackground="#5a5a5a")
+        self.camera_canvas.place(x=ax, y=ay)
+        self.camera_canvas.bind("<Button-1>", self._on_camera_click)
 
-        # ポインティング位置ビュー
         sx, sy, sw, sh = SCREEN_AREA
-        screen = cv2.resize(screen_canvas, (sw, sh))
-        canvas[sy:sy + sh, sx:sx + sw] = screen
-        cv2.rectangle(canvas, (sx, sy), (sx + sw - 1, sy + sh - 1), (90, 90, 90), 1)
+        self.screen_canvas = tk.Canvas(self.root, width=sw, height=sh,
+                                       bg="#000000", highlightthickness=1,
+                                       highlightbackground="#5a5a5a")
+        self.screen_canvas.place(x=sx, y=sy)
 
-        # 4隅指定モードのクリック済み隅
+        self.status_label = tk.Label(
+            self.root, text="", anchor="nw", justify="left", fg="#e6e6e6",
+            bg="#1c1c1c", font=("Meiryo UI", 10), wraplength=RIGHT_COL_WIDTH - 12)
+        self.status_label.place(x=sx + 6, y=sy + sh + 8)
+
+        bx, by, bw, bh = BAR_AREA
+        self.button_frame = tk.Frame(self.root, bg="#1c1c1c")
+        self.button_frame.place(x=bx, y=by + 8)
+        self.buttons: dict[str, tk.Button] = {}
+        self.root.focus_force()
+
+    # ---- 入力 ----
+
+    def _on_camera_click(self, event) -> None:
+        uv = self.mapper.to_camera(event.x, event.y)
+        if uv is not None:
+            self.on_camera_click(uv[0], uv[1])
+
+    # ---- 更新 ----
+
+    def update_camera(self, frame_bgr: np.ndarray, corner_points: list[tuple[float, float]] | None = None) -> None:
+        """カメラ映像(重畳済みBGR)を表示する. corner_points はカメラ画素座標."""
+        disp = cv2.resize(frame_bgr, (self.mapper.dw, self.mapper.dh))
+        rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
+        self._photo_cam = ImageTk.PhotoImage(Image.fromarray(rgb))
+        self.camera_canvas.delete("all")
+        self.camera_canvas.create_image(self.mapper.dx, self.mapper.dy,
+                                        image=self._photo_cam, anchor="nw")
         if corner_points:
-            self._draw_corners(canvas, texts, corner_points)
+            pts = [self.mapper.to_display(u, v) for u, v in corner_points]
+            for i, (px, py) in enumerate(pts):
+                self.camera_canvas.create_oval(px - 6, py - 6, px + 6, py + 6,
+                                               fill="#ff0000", outline="")
+                self.camera_canvas.create_text(px + 8, py - 12, text=str(i + 1),
+                                               fill="yellow", font=("Meiryo UI", 9, "bold"))
+            if len(pts) >= 2:
+                self.camera_canvas.create_line(*[c for p in pts for c in p],
+                                               fill="lime", width=2,
+                                               closed=len(pts) == 4)
 
-        # 状態表示(右カラム幅に収まるよう折り返し)
-        if status_lines:
-            tx, ty = STATUS_AREA[0] + 6, STATUS_AREA[1] + 8
-            max_chars = max(8, (STATUS_AREA[2] - 12) // 16)
-            for text, color in status_lines:
-                chunks = [text[i:i + max_chars] for i in range(0, len(text), max_chars)]
-                for chunk in chunks:
-                    texts.append((tx, ty, chunk, 16, color))
-                    ty += 24
-                ty += 6
+    def update_screen(self, screen_bgr: np.ndarray) -> None:
+        sx, sy, sw, sh = SCREEN_AREA
+        disp = cv2.resize(screen_bgr, (sw, sh))
+        rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
+        self._photo_screen = ImageTk.PhotoImage(Image.fromarray(rgb))
+        self.screen_canvas.delete("all")
+        self.screen_canvas.create_image(0, 0, image=self._photo_screen, anchor="nw")
 
-        # ボタン列
-        if buttons:
-            for btn in buttons:
-                self._draw_button(canvas, btn, texts)
-            cv2.rectangle(canvas, (BAR_AREA[0], BAR_AREA[1]),
-                          (BAR_AREA[0] + BAR_AREA[2] - 1, BAR_AREA[1] + BAR_HEIGHT - 1),
-                          (70, 70, 70), 1)
+    def set_status(self, lines: list[str]) -> None:
+        self.status_label.config(text="\n".join(lines))
 
-        return self._draw_texts(canvas, texts)
+    def set_buttons(self, defs: list[ButtonDef]) -> None:
+        key = tuple((d.id, d.label, d.enabled) for d in defs)
+        if key == self._last_button_key:
+            return
+        self._last_button_key = key
+        for btn in self.buttons.values():
+            btn.destroy()
+        self.buttons.clear()
+        for i, d in enumerate(defs):
+            fg = "white"
+            bg = "#c00000" if d.danger else "#009600"
+            if not d.enabled:
+                fg = "#828282"
+                bg = "#2d2d2d"
+            btn = tk.Button(self.button_frame, text=d.label, state="normal" if d.enabled else "disabled",
+                            command=lambda bid=d.id: self.on_button(bid),
+                            fg=fg, bg=bg, activebackground=bg, activeforeground=fg,
+                            font=("Meiryo UI", 11, "bold"), width=11, relief="raised", bd=1)
+            btn.grid(row=0, column=i, padx=(0 if i == 0 else 10), pady=6, ipady=6)
 
-    def _draw_corners(self, canvas, texts, corner_points):
-        pts = [self.to_display_coords(u, v) for u, v in corner_points]
-        for i, (px, py) in enumerate(pts):
-            cv2.circle(canvas, (px, py), 6, (0, 0, 255), -1)
-            texts.append((px + 8, py - 20, str(i + 1), 16, (0, 255, 255)))
-        if len(pts) >= 2:
-            poly = np.array(pts, np.int32).reshape((-1, 1, 2))
-            cv2.polylines(canvas, [poly], len(pts) == 4, (0, 255, 0), 2)
+    def minimize(self) -> None:
+        """ウィンドウを最小化する(操作開始時)."""
+        self.root.iconify()
 
-    def _draw_button(self, canvas, btn: Button, texts):
-        bx, by, bw, bh = btn.rect
-        color = btn.color if btn.enabled else (45, 45, 45)
-        text_color = btn.text_color if btn.enabled else (130, 130, 130)
-        cv2.rectangle(canvas, (bx, by), (bx + bw - 1, by + bh - 1), color, -1)
-        cv2.rectangle(canvas, (bx, by), (bx + bw - 1, by + bh - 1), (110, 110, 110), 1)
-        # ラベル中央寄り
-        font = self._font(18)
-        w_est = int(len(btn.label) * 18 * 0.9) if font else len(btn.label) * 12
-        tx = bx + max(4, (bw - w_est) // 2)
-        ty = by + (bh - 22) // 2
-        texts.append((tx, ty, btn.label, 18, text_color))
+    def after(self, ms: int, fn) -> None:
+        self.root.after(ms, fn)
 
-    def _draw_texts(self, canvas, texts) -> np.ndarray:
-        """PIL でテキストを一括描画(フォント無し時は cv2 で ASCII のみ)."""
-        if not texts:
-            return canvas
-        if self._font_path is None:
-            out = canvas
-            for x, y, text, _size, color in texts:
-                cv2.putText(out, text, (x, y + 14), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
-            return out
-        img = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
-        draw = ImageDraw.Draw(img)
-        for x, y, text, size, color in texts:
-            font = self._font(size)
-            if font is not None:
-                draw.text((x, y), text, font=font, fill=(color[2], color[1], color[0]))
-        return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+    def run(self) -> None:
+        self.root.mainloop()
+
+    def close(self) -> None:
+        try:
+            self.root.destroy()
+        except tk.TclError:
+            pass

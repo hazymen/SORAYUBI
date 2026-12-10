@@ -1,85 +1,84 @@
-"""設定ウィンドウUI(SettingsView)の単体テスト."""
+"""設定ウィンドウUI(SettingsWindow)の単体テスト(Tk非依存の純粋ロジック)."""
 from __future__ import annotations
 
-import numpy as np
 import pytest
 
 from src.ui.settings_view import (
-    BAR_AREA,
     CAMERA_AREA,
     SCREEN_AREA,
-    Button,
-    SettingsView,
+    BAR_AREA,
+    WINDOW_WIDTH,
+    CameraMapper,
+    build_button_defs,
 )
 
 
 @pytest.fixture
-def view() -> SettingsView:
-    return SettingsView(camera_size=(1280, 720), screen_size=(640, 360))
+def mapper() -> CameraMapper:
+    return CameraMapper(CAMERA_AREA[2], CAMERA_AREA[3], 1280, 720)
 
 
 def test_layout_dimensions():
-    """ウィンドウ全体にカメラ領域・画面領域・ボタンバーが収まる."""
+    """カメラ領域・画面領域・ボタンバーがウィンドウ内に収まる."""
     ax, ay, aw, ah = CAMERA_AREA
     sx, sy, sw, sh = SCREEN_AREA
     bx, by, bw, bh = BAR_AREA
-    assert CAMERA_AREA[3] == 531
     assert ay == 8 and ax == 8
     assert ax + aw + 8 == sx          # カメラ領域の右隣が画面領域
     assert by == ay + ah + 8          # ボタンバーはカメラ領域の直下
-    assert bx + bw == 1280 - 8        # バーはウィンドウ幅に収まる
+    assert bx + bw == WINDOW_WIDTH - 8
 
 
-def test_to_camera_coords_roundtrip(view: SettingsView):
-    """ウィンドウ座標 -> カメラ座標 -> ウィンドウ座標の往復が一致する."""
-    dx, dy = view.to_display_coords(640, 360)  # 画面中央
-    u, v = view.to_camera_coords(dx, dy)
+def test_camera_mapper_roundtrip(mapper: CameraMapper):
+    """ウィジェット座標 -> カメラ座標 -> ウィジェット座標の往復が一致する."""
+    dx, dy = mapper.to_display(640, 360)
+    u, v = mapper.to_camera(dx, dy)
     assert u == pytest.approx(640, abs=1.0)
     assert v == pytest.approx(360, abs=1.0)
 
 
-def test_to_camera_coords_outside_is_none(view: SettingsView):
+def test_camera_mapper_outside_is_none(mapper: CameraMapper):
     """カメラ映像領域外のクリックは None (隅指定に使われない)."""
-    assert view.to_camera_coords(2, 2) is None
-    assert view.to_camera_coords(view.width - 2, view.height - 2) is None
+    assert mapper.to_camera(-1, 100) is None
+    assert mapper.to_camera(100, -1) is None
 
 
-def test_hit_test_returns_enabled_button(view: SettingsView):
-    """有効ボタンのみヒットする."""
-    btn = Button("b1", "テスト", (10, 10, 100, 40))
-    other = Button("b2", "無効", (200, 10, 100, 40), enabled=False)
-    assert SettingsView.hit_test(50, 30, [btn, other]) is btn
-    assert SettingsView.hit_test(250, 30, [btn, other]) is None
-    assert SettingsView.hit_test(500, 30, [btn, other]) is None
+def test_camera_mapper_letterbox_area_is_none():
+    """アスペクト比が異なり余白が生じる場合、余白クリックは None."""
+    letter = CameraMapper(944, 531, 640, 480)  # 4:3 -> 左右に余白
+    assert letter.to_camera(10, 10) is None          # 左余白
+    assert letter.to_camera(letter.dx + 10, 10) is not None  # 映像領域内
 
 
-def test_button_contains():
-    btn = Button("b", "x", (5, 5, 20, 10))
-    assert btn.contains(5, 5)
-    assert btn.contains(24, 14)
-    assert not btn.contains(25, 15)
-    assert not btn.contains(4, 5)
+def test_button_defs_normal_mode():
+    """通常モード: 判定範囲指定/操作開始/カメラ切替の3ボタン."""
+    defs = build_button_defs(operating=False, calib_mode=False, corners_len=0, can_start=True)
+    assert [d.id for d in defs] == ["calib", "start_stop", "camera"]
+    assert defs[0].enabled and defs[1].enabled and defs[2].enabled
+    assert defs[1].label == "操作開始"
+    assert defs[1].danger is False
 
 
-def test_render_produces_canvas(view: SettingsView):
-    """レンダリングが指定サイズのキャンバスを返す(変換異常がないか)."""
-    camera = np.zeros((720, 1280, 3), dtype=np.uint8)
-    screen = np.zeros((360, 640, 3), dtype=np.uint8)
-    buttons = [Button("b", "開始", (8, BAR_AREA[1] + 10, 120, 44))]
-    canvas = view.render(camera, screen, status_lines=[("状態: 停止中", (0, 200, 0))],
-                         buttons=buttons, corner_points=[(100.0, 100.0)])
-    assert canvas.shape == (view.height, view.width, 3)
+def test_button_defs_operating():
+    """操作中: 判定範囲指定・カメラ切替が無効、操作停止(赤)に変わる."""
+    defs = build_button_defs(operating=True, calib_mode=False, corners_len=0, can_start=True)
+    assert defs[0].enabled is False
+    assert defs[1].enabled is True
+    assert defs[1].label == "操作停止"
+    assert defs[1].danger is True
+    assert defs[2].enabled is False
 
 
-def test_corner_points_drawn_inside_camera_area(view: SettingsView):
-    """隅マーカーはカメラ表示領域内に描画される."""
-    camera = np.zeros((720, 1280, 3), dtype=np.uint8)
-    screen = np.zeros((360, 640, 3), dtype=np.uint8)
-    canvas = view.render(camera, screen, corner_points=[(0.0, 0.0), (1280.0, 720.0)])
-    dx, dy = view.to_display_coords(0.0, 0.0)
-    ax, ay, _, _ = CAMERA_AREA
-    assert ax <= dx < ax + CAMERA_AREA[2]
-    assert ay <= dy < ay + CAMERA_AREA[3]
-    # 描画が行われている(座標近傍に赤マーカーがある)
-    region = canvas[max(0, dy - 6):dy + 7, max(0, dx - 6):dx + 7]
-    assert (region[:, :, 2] > 200).any()
+def test_button_defs_calib_mode():
+    """4隅指定モード: 確定/クリア/キャンセルに切り替わり、4点未満は確定不可."""
+    defs = build_button_defs(operating=False, calib_mode=True, corners_len=2, can_start=True)
+    assert [d.id for d in defs] == ["calib_confirm", "calib_clear", "calib_cancel"]
+    assert defs[0].enabled is False
+    defs = build_button_defs(operating=False, calib_mode=True, corners_len=4, can_start=True)
+    assert defs[0].enabled is True
+
+
+def test_button_defs_start_disabled_without_camera():
+    """カメラ未準備(スナップショット無し)では操作開始を無効化."""
+    defs = build_button_defs(operating=False, calib_mode=False, corners_len=0, can_start=False)
+    assert defs[1].enabled is False

@@ -1,4 +1,4 @@
-"""メインアプリケーション(設定ウィンドウ)."""
+"""メインアプリケーション(設定ウィンドウ / Tk UI + 検出ワーカースレッド)."""
 from __future__ import annotations
 
 import sys
@@ -25,12 +25,13 @@ from src.camera_manager import CameraManager, load_camera_profiles
 from src.interaction.interaction_detector import InteractionDetector, InteractionState
 from src.interaction.pc_controller import PCController, PynputMouse
 from src.interaction.smoother import EMASmoother, ScalarEMA
+from src.tracking.capture_thread import CaptureThread
 from src.tracking.detect_worker import DetectWorker
 from src.tracking.finger_3d import Finger3DEstimator
 from src.tracking.hand_roles import HandRoleTracker
 from src.ui.overlay import draw_tracking_overlay
 from src.ui.screen_view import ScreenView
-from src.ui.settings_view import BAR_AREA, Button, MARGIN, WINDOW_TITLE, SettingsView
+from src.ui.settings_view import SettingsWindow, build_button_defs
 
 
 def setup_estimator(calibration: SurfaceCalibration, config: dict, palm_width_m: float | None = None) -> Finger3DEstimator:
@@ -58,11 +59,11 @@ def setup_interaction_detector(
     unit_mode: bool = False,
     plane_size_m: tuple[float, float] | None = None,
 ) -> InteractionDetector:
-    """状態機械(距離非依存)を生成。距離はカーソル表示ゲートとドラッグ閾値の実寸換算のみに使用(design.md §8)."""
+    """状態機械(距離非依存)を生成。距離はカーソル反映ゲートとドラッグ閾値の実寸換算のみに使用(design.md §8)."""
     dist_cfg = config["distances"]
     drag_start_m = config["gesture"].get("drag_start_cm", 2.5) / 100.0
     if unit_mode:
-        # スケール未確定時は単位スケール距離でカーソル表示ゲートのみ運用。
+        # スケール未確定時は単位スケール距離でカーソル反映ゲートのみ運用。
         # 平面実寸が不明のためドラッグ移動量判定は無効(design.md §8)
         return InteractionDetector(
             cursor_enable_m=dist_cfg["calibration_cursor_enable_unit"],
@@ -115,7 +116,7 @@ def heal_loaded_calibration(
 ) -> SurfaceCalibration:
     """読込した較正のスケールが有効範囲外なら単位スケールへリセット(自動修復).
 
-    異常スケール(例: 数十mの壁)が保存されると距離表示・判定が全て破綻するため、
+    異常スケール(例: 数十mの壁)が保存されると距離推定・判定が全て破綻するため、
     surface_min/max_cm の範囲外は無効とみなし、指タッチ再較正を促す.
     """
     dist_cfg = config["distances"]
@@ -203,57 +204,21 @@ def _apply_touch_calibration(
     return calibration, estimated_palm_width
 
 
-def _minimize_settings_window() -> None:
-    """設定ウィンドウを最小化する (HighGUI に最小化APIが無いため Win32 を使用)."""
-    try:
-        import ctypes
-        hwnd = ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE)
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(int(hwnd), 6)  # SW_MINIMIZE
-    except Exception as e:
-        print(f"Minimize failed: {e}")
-
-
-def _window_open() -> bool:
-    """設定ウィンドウがまだ存在するか(X ボタンで閉じられたら False).
-
-    FindWindowW(タイトル一致)を主判定とし、失敗時は WND_PROP_VISIBLE にフォールバックする.
-    """
-    try:
-        import ctypes
-        if ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE):
-            return True
-    except Exception:
-        pass
-    try:
-        return cv2.getWindowProperty(WINDOW_TITLE, cv2.WND_PROP_VISIBLE) >= 1
-    except cv2.error:
-        return False
-
-
 def main():
     config = load_config()
     profiles = load_camera_profiles(config)
     camera_index = config.get("camera_index", 0)
 
     camera_manager = CameraManager(profiles, camera_index)
-    cap = camera_manager.start()
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    profile = camera_manager.current_profile
 
     base_calib_path = Path(config.get("calibration_path", "calibration.json"))
     calib_path = camera_manager.get_calibration_path(APP_DIR / base_calib_path)
 
-    profile = camera_manager.current_profile
     K = _get_camera_matrix(profile)
 
     model_path = ROOT / "models" / "hand_landmarker.task"
     num_hands = int(config["hand"].get("num_hands", 2))
-    # 検出はワーカースレッドで実行する(§11.2)。
-    # mediapipe の検出呼び出しは散発的に長時間ブロックすることがあり、
-    # UIスレッドで呼ぶとウィンドウが「応答なし」になるため分離する。
-    detect_worker = DetectWorker(model_path, num_hands)
-    detect_worker.start()
 
     calibration = load_calibration(calib_path, config)
 
@@ -290,17 +255,28 @@ def main():
     win_cfg = config.get("windows", {})
     screen_win = win_cfg.get("screen", {"width": 640, "height": 360})
     screen_view = ScreenView(width=screen_win["width"], height=screen_win["height"])
-    settings = SettingsView(camera_size=(width, height), screen_size=(screen_win["width"], screen_win["height"]))
 
+    # 撮像・検出はワーカースレッドで実行する(§11.2)。
+    # UI(Tk)スレッドは決してブロッキング呼び出しを行わない。
+    capture = CaptureThread(profiles, camera_index)
+    capture.start()
+    detect_worker = DetectWorker(model_path, num_hands)
+    detect_worker.start()
     pc_controller = PCController(PynputMouse())
-
-    calibration_click_reported = False
-    was_pointing = False
-    window_seen = False  # 終了判定は「ウィンドウを一度確認できた後」に限定する
 
     operating = False            # 操作反映中
     calib_mode = calibration is None  # 4隅指定モード(起動時に較正がなければ自動で入る)
-    click_state: dict = {"buttons": [], "calib_mode": calib_mode, "corners": []}
+    corners: list[tuple[float, float]] = []  # 判定範囲指定モードのクリック済み隅(カメラ画素座標)
+    closing = False              # ウィンドウ閉じ要求
+    calibration_click_reported = False
+    was_pointing = False
+    last_pose_dbg = 0.0
+    waiting_since: float | None = None   # 検出スナップショットが途絶えてからの経過
+    worker_restarts = 0
+    detect_stale_s = 2.0       # スナップショットがこれより古いと検出停止扱い
+    detect_restart_s = 15.0    # 停止がこれより続いたらトラッカーを再生成する
+    detect_restart_max = 5
+    state = InteractionState.IDLE
 
     def _rebuild_after_calibration_change() -> None:
         """較正変更後の estimator / interaction 再生成と状態リセット."""
@@ -316,25 +292,24 @@ def main():
         distance_smoother.reset()
         estimator.reset()
         screen_view.reset()
-        calibration_click_reported = False
 
     def _switch_camera() -> None:
         """次のカメラへ切替. 較正・推定器を切替先用に再構築する."""
-        nonlocal cap, width, height, detect_worker, calib_path, profile, K, calibration, calib_mode
+        nonlocal capture, detect_worker, calib_path, profile, K, calibration, calib_mode
         camera_manager.next_camera()
+        capture.stop()
         detect_worker.stop()
-        cap = camera_manager.start()
-        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        capture = CaptureThread(profiles, camera_manager.index)
+        capture.start()
+        detect_worker = DetectWorker(model_path, num_hands)
+        detect_worker.start()
         calib_path = camera_manager.get_calibration_path(APP_DIR / base_calib_path)
         profile = camera_manager.current_profile
         K = _get_camera_matrix(profile)
         print(f"Switched to camera {profile.camera_id} ({profile.name})")
         calibration = load_calibration(calib_path, config)
-        click_state["corners"] = []
+        corners.clear()
         calib_mode = calibration is None
-        detect_worker = DetectWorker(model_path, num_hands)
-        detect_worker.start()
         if calibration is not None:
             _rebuild_after_calibration_change()
         else:
@@ -342,19 +317,12 @@ def main():
             cursor_smoother.reset()
             distance_smoother.reset()
             screen_view.reset()
-        settings_view_refresh()
-
-    def settings_view_refresh() -> None:
-        """カメラ解像度が変わった場合に SettingsView の座標変換を更新."""
-        nonlocal settings
-        settings = SettingsView(camera_size=(width, height),
-                                screen_size=(screen_win["width"], screen_win["height"]))
 
     def _start_operation() -> None:
         nonlocal operating
         operating = True
         print("Operation started: pointing/click are reflected to the PC.")
-        _minimize_settings_window()
+        window.minimize()
 
     def _stop_operation() -> None:
         nonlocal operating
@@ -365,14 +333,13 @@ def main():
         print("Operation stopped.")
 
     def dispatch(button_id: str) -> None:
-        """ボタン入力を処理する."""
+        """ボタン入力を処理する(Tkスレッドから呼ばれる)."""
         nonlocal operating, calib_mode, calibration
-        corners = click_state["corners"]
         if button_id == "start_stop":
-            snap = detect_worker.snapshot
+            snap = capture.snapshot
             if operating:
                 _stop_operation()
-            elif calibration is not None and snap is not None:
+            elif calibration is not None and snap is not None and snap.camera_ready:
                 _start_operation()
         elif button_id == "calib" and not operating:
             calib_mode = True
@@ -399,61 +366,40 @@ def main():
             _stop_operation()
             _switch_camera()
 
-    def on_mouse(event: int, x: int, y: int, flags: int, param) -> None:
-        del flags, param
-        if event != cv2.EVENT_LBUTTONDOWN:
-            return
-        btn = SettingsView.hit_test(x, y, click_state["buttons"])
-        if btn is not None:
-            dispatch(btn.id)
-            return
-        if click_state["calib_mode"]:
-            uv = settings.to_camera_coords(x, y)
-            if uv is not None and len(click_state["corners"]) < 4:
-                click_state["corners"].append(uv)
+    def on_camera_click(u: float, v: float) -> None:
+        """判定範囲指定モード中のカメラ映像クリック(Tkスレッド)."""
+        if calib_mode and len(corners) < 4:
+            corners.append((u, v))
 
-    cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_AUTOSIZE)
-    cv2.setMouseCallback(WINDOW_TITLE, on_mouse)
+    def on_close() -> None:
+        nonlocal closing
+        closing = True
 
-    def build_buttons() -> list[Button]:
-        corners_len = len(click_state["corners"])
-        y = BAR_AREA[1] + 10
-        if calib_mode:
-            return [
-                Button("calib_confirm", "確定", (MARGIN, y, 120, 44),
-                       enabled=corners_len == 4, color=(0, 140, 0)),
-                Button("calib_clear", "クリア", (MARGIN + 130, y, 110, 44)),
-                Button("calib_cancel", "キャンセル", (MARGIN + 250, y, 140, 44), color=(0, 70, 140)),
-            ]
-        return [
-            Button("calib", "判定範囲指定", (MARGIN, y, 170, 44), enabled=not operating),
-            Button("start_stop", "操作停止" if operating else "操作開始",
-                   (MARGIN + 180, y, 150, 44),
-                   color=(0, 0, 200) if operating else (0, 150, 0)),
-            Button("camera", "カメラ切替", (MARGIN + 340, y, 150, 44), enabled=not operating),
-        ]
+    window = SettingsWindow(
+        camera_size=(profile.width, profile.height),
+        screen_size=(screen_win["width"], screen_win["height"]),
+        on_button=dispatch,
+        on_camera_click=on_camera_click,
+        on_close=on_close,
+    )
 
-    def build_status_lines(state: InteractionState, ctrl_label: str, stalled: bool = False) -> list[tuple[str, tuple]]:
-        lines: list[tuple[str, tuple]] = [
-            (f"操作: {'実行中' if operating else '停止中'}",
-             (0, 100, 255) if operating else (0, 200, 0)),
-            (f"判定: {state.name}  ctrl={ctrl_label}", (230, 230, 230)),
+    def build_status_lines(ctrl_label: str, stalled: bool) -> list[str]:
+        lines: list[str] = [
+            f"操作: {'実行中' if operating else '停止中'}",
+            f"判定: {state.name}  ctrl={ctrl_label}",
         ]
         if stalled:
-            lines.append(("検出が停止しています(カメラ/推論の応答待ち)", (0, 100, 255)))
+            lines.append("検出が停止しています(カメラ/推論の応答待ち)")
         if calib_mode:
-            n = len(click_state["corners"])
-            lines.append((f"判定範囲の4隅を順にクリック ({n}/4)", (0, 220, 220)))
+            lines.append(f"判定範囲の4隅を順にクリック ({len(corners)}/4)")
         elif calibration is None:
-            lines.append(("判定範囲が未設定です。「判定範囲指定」で4隅を指定してください", (0, 220, 220)))
+            lines.append("判定範囲が未設定です。「判定範囲指定」で4隅を指定してください")
         elif not calibration.is_ready:
-            lines.append(("スケール未較正: 平面に近づき、コントロールハンドでグー(クリック)"
-                          "すると自動較正されます", (0, 220, 220)))
+            lines.append("スケール未較正: 平面に近づき、コントロールハンドでグー(クリック)すると自動較正されます")
         else:
-            lines.append((f"スケール較正済み (平面距離 {calibration.plane_distance_cam*100:.0f}cm)",
-                          (170, 170, 170)))
-        lines.append((f"カメラ: {profile.name}", (170, 170, 170)))
-        lines.append(("操作方法: グー=押下 / パー=解放 / 握ったまま移動=ドラッグ", (150, 150, 150)))
+            lines.append(f"スケール較正済み (平面距離 {calibration.plane_distance_cam*100:.0f}cm)")
+        lines.append(f"カメラ: {profile.name}")
+        lines.append("操作方法: グー=押下 / パー=解放 / 握ったまま移動=ドラッグ")
         return lines
 
     print(f"Start with camera {profile.camera_id} ({profile.name})")
@@ -463,24 +409,27 @@ def main():
     if calibration is None:
         print("No calibration found. Specify 4 corners with the [判定範囲指定] button.")
 
-    last_pose_dbg = 0.0
-    waiting_since: float | None = None   # 検出スナップショットが途絶えてからの経過
-    worker_restarts = 0
-    detect_stale_s = 2.0       # スナップショットがこれより古いと検出停止扱い
-    detect_restart_s = 15.0    # 停止がこれより続いたらトラッカーを再生成する
-    detect_restart_max = 5
-    while True:
+    def tick() -> None:
+        """UI更新サイクル(Tkスレッド). ワーカーのスナップショットを消費する."""
+        nonlocal state, calibration_click_reported, was_pointing, last_pose_dbg, waiting_since, worker_restarts
+        nonlocal calib_mode, detect_worker, calibration
+        if closing:
+            return
         now = time.perf_counter()
-        ok, frame = cap.read()
-        if not ok:
-            # 読み出し失敗時もイベントポンプだけは回してウィンドウを維持する
-            cv2.waitKey(1)
-            if _window_open():
-                window_seen = True
-            elif window_seen:
-                break
-            time.sleep(0.02)
-            continue
+        fsnap = capture.snapshot
+
+        if fsnap is None or not fsnap.camera_ready:
+            # カメラ初期化中/エラー: 黒いカメラ領域で待機(UIスレッドはブロックしない)
+            message = fsnap.error if fsnap is not None and fsnap.error else "カメラを初期化中..."
+            black = np.zeros((2, 2, 3), dtype=np.uint8)
+            window.update_camera(black, None)
+            window.update_screen(screen_view.render(None, state, 0.0))
+            window.set_status([message])
+            window.set_buttons(build_button_defs(operating, calib_mode, len(corners), can_start=False))
+            window.after(50, tick)
+            return
+
+        frame = fsnap.frame
         detect_worker.submit(frame)
 
         snap = detect_worker.snapshot
@@ -490,7 +439,7 @@ def main():
                 waiting_since = now
             elif now - waiting_since > detect_restart_s and worker_restarts < detect_restart_max:
                 # 検出が長時間ブロック: トラッカーを再生成する。
-                # ブロック中のスレッドは放棄されるが、カメラはUIスレッド所有のため競合しない(§11.2)
+                # ブロック中のスレッドは放棄されるが、カメラは撮像スレッド内のため競合しない(§11.2)
                 print("Detection stalled; restarting the detector...")
                 detect_worker.stop()
                 detect_worker = DetectWorker(model_path, num_hands)
@@ -508,156 +457,144 @@ def main():
                 None, control_lost=True, pointing_present=False, cursor_norm=None,
             )
             display_frame = frame if snap is None else snap.frame
-            display_fps = snap.fps if snap is not None else 0.0
-            camera_view = draw_tracking_overlay(
-                display_frame, calibration, [], None, state, None, display_fps,
+            cv_view = draw_tracking_overlay(
+                display_frame, calibration, [], None, state, None, 0.0,
                 profile_name=profile.name,
             )
-            screen_canvas = screen_view.render(None, state, display_fps)
-            buttons = build_buttons()
-            click_state["buttons"] = buttons
-            click_state["calib_mode"] = calib_mode
-            canvas = settings.render(
-                camera_view, screen_canvas,
-                status_lines=build_status_lines(state, "NONE", stalled=True),
-                buttons=buttons,
-                corner_points=click_state["corners"] if calib_mode else None,
-            )
-            cv2.imshow(WINDOW_TITLE, canvas)
+            camera_view = cv_view
+            screen_canvas = screen_view.render(None, state, 0.0)
+            ctrl_label = "NONE"
+            stalled = snap is not None
+            # 検出停止中はPC反映を停止(押しっぱなし暴発防止)
             pc_controller.update(state, None, reflect=False)
-            if _window_open():
-                window_seen = True
-            elif window_seen:
-                break
-            continue
+        else:
+            fps = snap.fps
+            hands, hands_world = snap.hands, snap.hands_world
 
-        frame = snap.frame
-        fps = snap.fps
-        hands, hands_world = snap.hands, snap.hands_world
+            roles = role_tracker.update(hands, hands_world)
+            pointing_present = roles.pointing_landmarks is not None
+            estimation = None
+            cursor_norm = None
+            distance_plane = None
+            cursor_enabled = False
 
-        roles = role_tracker.update(hands, hands_world)
-        pointing_present = roles.pointing_landmarks is not None
-        estimation = None
-        cursor_norm = None
-        distance_plane = None
-        cursor_enabled = False
+            # ポインティングハンドの再検出時は平滑化値をリセット(古い位置へのグライド防止)
+            if pointing_present and not was_pointing:
+                cursor_smoother.reset()
+                distance_smoother.reset()
+            was_pointing = pointing_present
 
-        # ポインティングハンドの再検出時は平滑化値をリセット(古い位置へのグライド防止)
-        if pointing_present and not was_pointing:
-            cursor_smoother.reset()
-            distance_smoother.reset()
-        was_pointing = pointing_present
+            if calibration is not None and pointing_present:
+                # 深度推定・距離・カーソルはすべてポインティングハンド基準(§2)
+                estimation = estimator.estimate(roles.pointing_landmarks, profile.width, profile.height)
+                if estimation is not None:
+                    smoothed_cursor = cursor_smoother.update(estimation["cursor_norm"])
+                    cursor_norm = (float(smoothed_cursor[0]), float(smoothed_cursor[1]))
+                    distance_plane = distance_smoother.update(estimation["distance_plane_m"])
+                    # カーソル反映ゲート。判定自体は距離非依存。
+                    cursor_enabled = interaction_detector.is_cursor_enabled(distance_plane)
 
-        if calibration is not None and pointing_present:
-            # 深度推定・距離・カーソルはすべてポインティングハンド基準(§2)
-            estimation = estimator.estimate(roles.pointing_landmarks, width, height)
-            if estimation is not None:
-                smoothed_cursor = cursor_smoother.update(estimation["cursor_norm"])
-                cursor_norm = (float(smoothed_cursor[0]), float(smoothed_cursor[1]))
-                distance_plane = distance_smoother.update(estimation["distance_plane_m"])
-                # カーソル表示ゲート。判定自体は距離非依存。
-                cursor_enabled = interaction_detector.is_cursor_enabled(distance_plane)
+            # コントロールハンドのポーズで状態更新。グー確定時にポインティングハンドが
+            # 映っていない場合はクリック不成立(§7.3)。
+            state = interaction_detector.update(
+                roles.control_pose,
+                control_lost=roles.control_lost,
+                control_reset=roles.control_reset,
+                pointing_present=pointing_present,
+                cursor_norm=cursor_norm,
+            )
 
-        # コントロールハンドのポーズで状態更新。グー確定時にポインティングハンドが
-        # 映っていない場合はクリック不成立(§7.3)。
-        state = interaction_detector.update(
-            roles.control_pose,
-            control_lost=roles.control_lost,
-            control_reset=roles.control_reset,
-            pointing_present=pointing_present,
-            cursor_norm=cursor_norm,
-        )
+            # 診断出力(debug): 秒1回、各手のmedian後直線性と状態をコンソールへ出力する(§7.1)。
+            if debug_enabled and now - last_pose_dbg >= 1.0:
+                last_pose_dbg = now
 
-        # 診断出力(debug): 秒1回、各手のmedian後直線性と状態をコンソールへ出力する(§7.1)。
-        if debug_enabled and now - last_pose_dbg >= 1.0:
-            last_pose_dbg = now
-            def fmt_metrics(m: dict[str, float] | None) -> str:
-                if not m:
-                    return "idx=-- mid=-- rng=-- pnk=--"
-                return (f"idx={m['index']:.2f} mid={m['middle']:.2f} "
-                        f"rng={m['ring']:.2f} pnk={m['pinky']:.2f}")
-            ctrl_name = roles.control_pose.name if roles.control_pose is not None else "NONE"
-            print(f"POSEDBG state={state.name} ctrl_pose={ctrl_name} "
-                  f"pointing[{fmt_metrics(roles.pointing_metrics)}] "
-                  f"ctrl[{fmt_metrics(roles.control_metrics)}]")
+                def fmt_metrics(m: dict[str, float] | None) -> str:
+                    if not m:
+                        return "idx=-- mid=-- rng=-- pnk=--"
+                    return (f"idx={m['index']:.2f} mid={m['middle']:.2f} "
+                            f"rng={m['ring']:.2f} pnk={m['pinky']:.2f}")
+                ctrl_name = roles.control_pose.name if roles.control_pose is not None else "NONE"
+                print(f"POSEDBG state={state.name} ctrl_pose={ctrl_name} "
+                      f"pointing[{fmt_metrics(roles.pointing_metrics)}] "
+                      f"ctrl[{fmt_metrics(roles.control_metrics)}]", flush=True)
 
-        # 実スケール未確定時はクリック判定成立+指先近接で自動較正(§5.2-A)。
-        # クリック1回につき1回だけ、成立瞬間の平滑化距離でスナップショット判定する。
-        if calibration is not None and not calibration.is_ready and state == InteractionState.CLICK:
-            if not calibration_click_reported:
-                calibration_click_reported = True
-                proximity_unit = config["distances"].get("calibration_touch_proximity_unit", 0.08)
-                if distance_plane is not None and distance_plane <= proximity_unit:
-                    try:
-                        calibration, _ = _apply_touch_calibration(calibration, estimation, config)
-                        calibration.save(calib_path)
-                        _rebuild_after_calibration_change()
-                        print(f"Auto scale calibrated: surface distance={calibration.plane_distance_cam*100:.1f}cm "
-                              f"size={calibration.plane_width_m*100:.1f}x{calibration.plane_height_m*100:.1f}cm")
-                    except Exception as e:
-                        print(f"Scale calibration failed: {e}")
+            # 実スケール未確定時はクリック判定成立+指先近接で自動較正(§5.2-A)。
+            # クリック1回につき1回だけ、成立瞬間の平滑化距離でスナップショット判定する。
+            if calibration is not None and not calibration.is_ready and state == InteractionState.CLICK:
+                if not calibration_click_reported:
+                    calibration_click_reported = True
+                    proximity_unit = config["distances"].get("calibration_touch_proximity_unit", 0.08)
+                    if distance_plane is not None and distance_plane <= proximity_unit:
+                        try:
+                            calibration, _ = _apply_touch_calibration(calibration, estimation, config)
+                            calibration.save(calib_path)
+                            _rebuild_after_calibration_change()
+                            print(f"Auto scale calibrated: surface distance={calibration.plane_distance_cam*100:.1f}cm "
+                                  f"size={calibration.plane_width_m*100:.1f}x{calibration.plane_height_m*100:.1f}cm")
+                        except Exception as e:
+                            print(f"Scale calibration failed: {e}")
+                    else:
+                        print("Click ignored for calibration: not close enough to the surface. "
+                              "Move closer and click again.")
+            elif state != InteractionState.CLICK:
+                # クリック解除で次回の較正を再有効化
+                calibration_click_reported = False
+
+            detected_hands = []
+            for lm in hands:
+                if roles.pointing_landmarks is not None and lm is roles.pointing_landmarks:
+                    label = "POINT"
+                elif roles.control_landmarks is not None and lm is roles.control_landmarks:
+                    label = "CONTROL"
                 else:
-                    print("Click ignored for calibration: not close enough to the surface. "
-                          "Move closer and click again.")
-        elif state != InteractionState.CLICK:
-            # クリック解除で次回の較正を再有効化
-            calibration_click_reported = False
+                    label = ""
+                detected_hands.append((lm, label))
+            ctrl_label = (
+                roles.control_pose.name if roles.control_pose is not None else "NONE"
+            )
+            camera_view = draw_tracking_overlay(
+                snap.frame, calibration, detected_hands, estimation, state,
+                roles.control_pose, fps,
+                profile_name=profile.name,
+                debug_metrics={
+                    "pointing": roles.pointing_metrics,
+                    "control": roles.control_metrics,
+                } if debug_enabled else None,
+            )
 
-        detected_hands = []
-        for lm in hands:
-            if roles.pointing_landmarks is not None and lm is roles.pointing_landmarks:
-                label = "POINT"
-            elif roles.control_landmarks is not None and lm is roles.control_landmarks:
-                label = "CONTROL"
-            else:
-                label = ""
-            detected_hands.append((lm, label))
-        ctrl_label = (
-            roles.control_pose.name if roles.control_pose is not None else "NONE"
-        )
-        camera_view = draw_tracking_overlay(
-            frame, calibration, detected_hands, estimation, state,
-            roles.control_pose, fps,
-            profile_name=profile.name,
-            debug_metrics={
-                "pointing": roles.pointing_metrics,
-                "control": roles.control_metrics,
-            } if debug_enabled else None,
-        )
+            # カーソル表示: 非操作中(IDLE/ARMED)は距離ゲート準拠、操作中(CLICK/DRAG)は
+            # 距離に係わらず常時表示(§8)。
+            clicking = state in (InteractionState.CLICK, InteractionState.DRAG)
+            render_cursor = cursor_norm if (clicking or cursor_enabled) else None
+            screen_canvas = screen_view.render(render_cursor, state, fps, ctrl_label)
+            stalled = False
 
-        # カーソル表示: 非操作中(IDLE/ARMED)は距離ゲート準拠、操作中(CLICK/DRAG)は
-        # 距離に係わらず常時表示(§8)。
-        clicking = state in (InteractionState.CLICK, InteractionState.DRAG)
-        render_cursor = cursor_norm if (clicking or cursor_enabled) else None
-        screen_canvas = screen_view.render(render_cursor, state, fps, ctrl_label)
+            # PC操作反映: 操作開始中のみ。非押下時は距離ゲート、押下中(CLICK/DRAG)は
+            # 距離に係わらずカーソルを追従させる(§8)。
+            pc_controller.update(
+                state, cursor_norm,
+                reflect=operating and (clicking or cursor_enabled),
+            )
 
-        buttons = build_buttons()
-        click_state["buttons"] = buttons
-        click_state["calib_mode"] = calib_mode
-        canvas = settings.render(
-            camera_view, screen_canvas,
-            status_lines=build_status_lines(state, ctrl_label),
-            buttons=buttons,
-            corner_points=click_state["corners"] if calib_mode else None,
-        )
-        cv2.imshow(WINDOW_TITLE, canvas)
+        window.update_camera(camera_view, corners if calib_mode else None)
+        window.update_screen(screen_canvas)
+        window.set_status(build_status_lines(ctrl_label, stalled))
+        window.set_buttons(build_button_defs(
+            operating, calib_mode, len(corners),
+            can_start=(calibration is not None and fsnap is not None and fsnap.camera_ready),
+        ))
 
-        # PC操作反映: 操作開始中のみ。非押下時は距離ゲート、押下中(CLICK/DRAG)は
-        # 距離に係わらずカーソルを追従させる(§8)。
-        pc_controller.update(
-            state, cursor_norm,
-            reflect=operating and (clicking or cursor_enabled),
-        )
+        if closing:
+            return
+        window.after(10, tick)
 
-        if _window_open():
-            window_seen = True
-        elif window_seen:
-            break
+    window.after(10, tick)
+    window.run()  # Tk メインループ(ウィンドウが閉じられるまで)
 
     _stop_operation()
     detect_worker.stop()
+    capture.stop()
     camera_manager.release()
-    cv2.destroyAllWindows()
 
 
 if __name__ == "__main__":

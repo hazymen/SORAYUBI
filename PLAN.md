@@ -90,7 +90,7 @@ kadai-kenkyu-xp1/
 │   ├── ui/
 │   │   ├── overlay.py             # カメラ映像への重畳(骨格・判定範囲・状態)
 │   │   ├── screen_view.py         # ポインティング位置ビュー(カーソル・クリック・ドラッグ表示)
-│   │   └── settings_view.py       # 設定ウィンドウ合成・オンスクリーンボタン
+│   │   └── settings_view.py       # 設定ウィンドウ(Tk)・実ボタン
 │   └── eval/
 │       └── accuracy_test.py       # 指し位置精度+距離精度の評価→CSV出力(exe非同梱)
 └── tests/                         # 平面較正・ポーズ・状態機械・PC反映・UIの単体テスト(pytest)
