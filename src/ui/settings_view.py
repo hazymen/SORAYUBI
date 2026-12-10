@@ -164,9 +164,13 @@ class SettingsWindow:
                 self.camera_canvas.create_text(px + 8, py - 12, text=str(i + 1),
                                                fill="yellow", font=("Meiryo UI", 9, "bold"))
             if len(pts) >= 2:
-                self.camera_canvas.create_line(*[c for p in pts for c in p],
-                                               fill="lime", width=2,
-                                               closed=len(pts) == 4)
+                flat = [c for p in pts for c in p]
+                if len(pts) == 4:
+                    # 4点そろったら閉じた四辺形でプレビュー表示
+                    self.camera_canvas.create_polygon(*flat, fill="",
+                                                      outline="lime", width=2)
+                else:
+                    self.camera_canvas.create_line(*flat, fill="lime", width=2)
 
     def update_screen(self, screen_bgr: np.ndarray) -> None:
         sx, sy, sw, sh = SCREEN_AREA

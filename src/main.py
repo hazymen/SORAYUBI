@@ -409,15 +409,12 @@ def main():
     if calibration is None:
         print("No calibration found. Specify 4 corners with the [判定範囲指定] button.")
 
-    def tick() -> None:
-        """UI更新サイクル(Tkスレッド). ワーカーのスナップショットを消費する."""
+    def _tick_body() -> int:
+        """1フレーム分のUI更新処理. 次回ティックまでのmsを返す."""
         nonlocal state, calibration_click_reported, was_pointing, last_pose_dbg, waiting_since, worker_restarts
         nonlocal calib_mode, detect_worker, calibration
-        if closing:
-            return
         now = time.perf_counter()
         fsnap = capture.snapshot
-
         if fsnap is None or not fsnap.camera_ready:
             # カメラ初期化中/エラー: 黒いカメラ領域で待機(UIスレッドはブロックしない)
             message = fsnap.error if fsnap is not None and fsnap.error else "カメラを初期化中..."
@@ -426,8 +423,7 @@ def main():
             window.update_screen(screen_view.render(None, state, 0.0))
             window.set_status([message])
             window.set_buttons(build_button_defs(operating, calib_mode, len(corners), can_start=False))
-            window.after(50, tick)
-            return
+            return 50
 
         frame = fsnap.frame
         detect_worker.submit(frame)
@@ -583,10 +579,22 @@ def main():
             operating, calib_mode, len(corners),
             can_start=(calibration is not None and fsnap is not None and fsnap.camera_ready),
         ))
+        return 10
 
+    def tick() -> None:
+        """UI更新チェーン. ティック内の例外でチェーンが止まらないようにする."""
         if closing:
             return
-        window.after(10, tick)
+        try:
+            delay = _tick_body()
+        except Exception:
+            # ティック内の例外でUI更新チェーンが止まらないようにする
+            import traceback
+            traceback.print_exc()
+            delay = 10
+        if closing:
+            return
+        window.after(delay, tick)
 
     window.after(10, tick)
     window.run()  # Tk メインループ(ウィンドウが閉じられるまで)
