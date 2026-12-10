@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import cv2
@@ -60,8 +61,14 @@ class HandTracker:
         """
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-        self._timestamp_ms += 33
-        result = self._landmarker.detect_for_video(mp_image, self._timestamp_ms)
+        # タイムスタンプは実時間ベースの単調増加とする。
+        # 固定ステップ(+33ms)の仮想クロックは実時間から乖離し、VIDEOモードの
+        # グラフが散発的にスタール(検出呼び出しが戻らなくなる)事象の引き金になる。
+        timestamp_ms = int(time.perf_counter() * 1000.0)
+        if timestamp_ms <= self._timestamp_ms:
+            timestamp_ms = self._timestamp_ms + 1
+        self._timestamp_ms = timestamp_ms
+        result = self._landmarker.detect_for_video(mp_image, timestamp_ms)
         hands = [
             {idx: (lm.x, lm.y, lm.z) for idx, lm in enumerate(hand)}
             for hand in result.hand_landmarks

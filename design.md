@@ -71,6 +71,7 @@ kadai-kenkyu-xp1/
 │   │   └── surface_calib.py      # 平面較正・4隅指定入力（§5）
 │   ├── tracking/
 │   │   ├── hand_tracker.py       # MediaPipe HandLandmarker(VIDEO)ラッパー(world landmarks含む)
+│   │   ├── detect_worker.py      # 検出ワーカースレッド(UIスレッド分離・スタール自動回復, §11.2)
 │   │   ├── hand_roles.py         # 両手の役割割り当て・同一手追跡（§7.2）
 │   │   ├── finger_3d.py          # 指先3D推定・距離算出（§6）
 │   │   └── pose_gesture.py       # POINTING/OPEN/FIST/NEUTRALポーズ判定（§7.1）
@@ -394,15 +395,29 @@ eval:
 4. estimator / HandRoleTracker / interaction（スケール未確定時は unit_mode ゲート・ドラッグ判定無効）を生成
 5. 設定ウィンドウを生成しマウスコールバックを登録
 
-### 11.2 メインループ（毎フレーム）
+### 11.2 メインループ（UIスレッド / 検出ワーカー構成）
 
-撮像 → HandLandmarker検出（num_hands=2、landmarks + world landmarks）→
+**UIスレッド(毎フレーム)**:
+撮像(cap.read) → フレームを検出ワーカーへ submit → 最新スナップショット取得 →
 HandRoleTracker.update → 役割割り当て（§7.2）→
 （ポインティングハンド検出時）estimator.estimate → cursor/distance EMA平滑化 →
 interaction_detector.update(control_pose, control_lost, control_reset, pointing_present, cursor_norm) →
 （スケール未確定かつクリック判定成立+近接なら自動較正 §5.2-A）→
 PC操作反映（§8.2）→ 設定ウィンドウ描画 → ボタン/ウィンドウ監視。
 
+**検出ワーカースレッド(detect_worker.py)**:
+HandTracker.detect を常時実行し、結果をスナップショット(フレーム+手+タイムスタンプ)として
+参照置換で公開する。UIスレッドは常に最新スナップショットのみを消費する。
+
+- **UIスレッド分離の理由**: mediapipe の同期検出呼び出しは環境により散発的に
+  長時間ブロックし、UIスレッドで呼ぶとウィンドウ全体が「応答なし」になる
+  （§13参照）。検出を分離することで、ブロックしてもUI・ボタン・PC操作停止は
+  常に生き続ける。未処理フレームは破棄され常に最新フレームのみ処理する。
+- **検出停止の監視と自動回復**: スナップショットが `detect_stale_s`(2.0s)より
+  古い間は手を未検出として扱い、前提喪失経由でPC反映も停止する。
+  停止が `detect_restart_s`(15.0s)を超えたら stop()+start() でトラッカーを
+  再生成する（ブロック中のワーカースレッドは放棄されるが、カメラはUIスレッド
+  所有のため再生成時のカメラ競合は発生しない）。再生成は最大5回。
 - **ポインティングハンド基準**: 深度推定・距離②③・手幅・カーソルの算出は
   ポインティングハンドのlandmarksのみを入力とする。コントロールハンドは距離推定に使用しない。
 - **ポインティングハンドの再検出時**: cursor/distance の EMA平滑化値を reset する
@@ -474,10 +489,12 @@ PC操作反映（§8.2）→ 設定ウィンドウ描画 → ボタン/ウィン
   影響はカーソル反映ゲート（平滑化距離で判定）・較正近接判定（クリック成立瞬間の
   スナップショット＋再試行）・ドラッグ開始閾値（平面実寸換算）に限定。
   距離推定自体は比率ベース距離 + medianフィルタ + 外れ値除去で吸収
-- mediapipe 1.0.x 系の新C-API(SerialDispatcher)には `detect_for_video` が散発的に
-  ネイティブ側でデッドロックする既知の問題がある（google-ai-edge/mediapipe#6233 同種）。
-  `requirements.txt` で `mediapipe>=1.3.0` を要求する（1.3.0 で180秒ソークテスト済み）。
-  発症するとメインスレッドが検出完了待ちで固まり、ウィンドウが「応答なし」になる
+- mediapipe の同期検出呼び出しは環境により散発的にネイティブ側で長時間ブロックし、
+  発症するとUIスレッドが検出完了待ちで固まり、ウィンドウが「応答なし」になる
+  （mediapipe 1.0.1 / 1.3.0 / 0.10.21 で再現、タイムスタンプ方式にも非依存。
+  google-ai-edge/mediapipe#6233 同種）。対策として検出をUIスレッドから分離した
+  ワーカースレッドで実行し、停止を監視してトラッカーを自動再生成する（§11.2）。
+  mediapipe は `requirements.txt` で 1.3.0 以上を要求する（検出速度の面で有利）
 - FOV仮定の誤差は絶対深度に比例増幅 → スケール確定後は比率ベース推定で影響抑制、または実測距離直設定
 - グー判定は画像ratioベースのため遠距離でジッタの影響を受けやすい →
   指ratioのmedianフィルタ + デバウンスで吸収。必要に応じて `debounce_frames` を調整（§7.2）

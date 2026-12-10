@@ -25,9 +25,9 @@ from src.camera_manager import CameraManager, load_camera_profiles
 from src.interaction.interaction_detector import InteractionDetector, InteractionState
 from src.interaction.pc_controller import PCController, PynputMouse
 from src.interaction.smoother import EMASmoother, ScalarEMA
+from src.tracking.detect_worker import DetectWorker
 from src.tracking.finger_3d import Finger3DEstimator
 from src.tracking.hand_roles import HandRoleTracker
-from src.tracking.hand_tracker import HandTracker
 from src.ui.overlay import draw_tracking_overlay
 from src.ui.screen_view import ScreenView
 from src.ui.settings_view import BAR_AREA, Button, MARGIN, WINDOW_TITLE, SettingsView
@@ -248,7 +248,12 @@ def main():
     K = _get_camera_matrix(profile)
 
     model_path = ROOT / "models" / "hand_landmarker.task"
-    tracker = HandTracker(model_path, num_hands=int(config["hand"].get("num_hands", 2)))
+    num_hands = int(config["hand"].get("num_hands", 2))
+    # 検出はワーカースレッドで実行する(§11.2)。
+    # mediapipe の検出呼び出しは散発的に長時間ブロックすることがあり、
+    # UIスレッドで呼ぶとウィンドウが「応答なし」になるため分離する。
+    detect_worker = DetectWorker(model_path, num_hands)
+    detect_worker.start()
 
     calibration = load_calibration(calib_path, config)
 
@@ -289,9 +294,6 @@ def main():
 
     pc_controller = PCController(PynputMouse())
 
-    fps = 0.0
-    frame_count = 0
-    fps_update_time = time.perf_counter()
     calibration_click_reported = False
     was_pointing = False
     window_seen = False  # 終了判定は「ウィンドウを一度確認できた後」に限定する
@@ -318,8 +320,9 @@ def main():
 
     def _switch_camera() -> None:
         """次のカメラへ切替. 較正・推定器を切替先用に再構築する."""
-        nonlocal cap, width, height, calib_path, profile, K, calibration, calib_mode
+        nonlocal cap, width, height, detect_worker, calib_path, profile, K, calibration, calib_mode
         camera_manager.next_camera()
+        detect_worker.stop()
         cap = camera_manager.start()
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -330,6 +333,8 @@ def main():
         calibration = load_calibration(calib_path, config)
         click_state["corners"] = []
         calib_mode = calibration is None
+        detect_worker = DetectWorker(model_path, num_hands)
+        detect_worker.start()
         if calibration is not None:
             _rebuild_after_calibration_change()
         else:
@@ -364,9 +369,10 @@ def main():
         nonlocal operating, calib_mode, calibration
         corners = click_state["corners"]
         if button_id == "start_stop":
+            snap = detect_worker.snapshot
             if operating:
                 _stop_operation()
-            elif calibration is not None:
+            elif calibration is not None and snap is not None:
                 _start_operation()
         elif button_id == "calib" and not operating:
             calib_mode = True
@@ -427,12 +433,14 @@ def main():
             Button("camera", "カメラ切替", (MARGIN + 340, y, 150, 44), enabled=not operating),
         ]
 
-    def build_status_lines(state: InteractionState, ctrl_label: str) -> list[tuple[str, tuple]]:
+    def build_status_lines(state: InteractionState, ctrl_label: str, stalled: bool = False) -> list[tuple[str, tuple]]:
         lines: list[tuple[str, tuple]] = [
             (f"操作: {'実行中' if operating else '停止中'}",
              (0, 100, 255) if operating else (0, 200, 0)),
             (f"判定: {state.name}  ctrl={ctrl_label}", (230, 230, 230)),
         ]
+        if stalled:
+            lines.append(("検出が停止しています(カメラ/推論の応答待ち)", (0, 100, 255)))
         if calib_mode:
             n = len(click_state["corners"])
             lines.append((f"判定範囲の4隅を順にクリック ({n}/4)", (0, 220, 220)))
@@ -455,19 +463,78 @@ def main():
     if calibration is None:
         print("No calibration found. Specify 4 corners with the [判定範囲指定] button.")
 
+    last_pose_dbg = 0.0
+    waiting_since: float | None = None   # 検出スナップショットが途絶えてからの経過
+    worker_restarts = 0
+    detect_stale_s = 2.0       # スナップショットがこれより古いと検出停止扱い
+    detect_restart_s = 15.0    # 停止がこれより続いたらトラッカーを再生成する
+    detect_restart_max = 5
     while True:
+        now = time.perf_counter()
         ok, frame = cap.read()
         if not ok:
+            # 読み出し失敗時もイベントポンプだけは回してウィンドウを維持する
+            cv2.waitKey(1)
+            if _window_open():
+                window_seen = True
+            elif window_seen:
+                break
+            time.sleep(0.02)
+            continue
+        detect_worker.submit(frame)
+
+        snap = detect_worker.snapshot
+        waiting = snap is None or (now - snap.stamp) > detect_stale_s
+        if waiting:
+            if waiting_since is None:
+                waiting_since = now
+            elif now - waiting_since > detect_restart_s and worker_restarts < detect_restart_max:
+                # 検出が長時間ブロック: トラッカーを再生成する。
+                # ブロック中のスレッドは放棄されるが、カメラはUIスレッド所有のため競合しない(§11.2)
+                print("Detection stalled; restarting the detector...")
+                detect_worker.stop()
+                detect_worker = DetectWorker(model_path, num_hands)
+                detect_worker.start()
+                worker_restarts += 1
+                waiting_since = None
+                snap = None
+        else:
+            waiting_since = None
+
+        if waiting:
+            # 検出結果なし: 前提喪失として扱い、PC反映を停止する。
+            # 初回モデル読込中は現在のカメラ映像、停止中は最後の検出フレームを表示する。
+            state = interaction_detector.update(
+                None, control_lost=True, pointing_present=False, cursor_norm=None,
+            )
+            display_frame = frame if snap is None else snap.frame
+            display_fps = snap.fps if snap is not None else 0.0
+            camera_view = draw_tracking_overlay(
+                display_frame, calibration, [], None, state, None, display_fps,
+                profile_name=profile.name,
+            )
+            screen_canvas = screen_view.render(None, state, display_fps)
+            buttons = build_buttons()
+            click_state["buttons"] = buttons
+            click_state["calib_mode"] = calib_mode
+            canvas = settings.render(
+                camera_view, screen_canvas,
+                status_lines=build_status_lines(state, "NONE", stalled=True),
+                buttons=buttons,
+                corner_points=click_state["corners"] if calib_mode else None,
+            )
+            cv2.imshow(WINDOW_TITLE, canvas)
+            pc_controller.update(state, None, reflect=False)
+            if _window_open():
+                window_seen = True
+            elif window_seen:
+                break
             continue
 
-        now = time.perf_counter()
-        frame_count += 1
-        if now - fps_update_time >= 1.0:
-            fps = frame_count / (now - fps_update_time)
-            frame_count = 0
-            fps_update_time = now
+        frame = snap.frame
+        fps = snap.fps
+        hands, hands_world = snap.hands, snap.hands_world
 
-        hands, hands_world = tracker.detect(frame)
         roles = role_tracker.update(hands, hands_world)
         pointing_present = roles.pointing_landmarks is not None
         estimation = None
@@ -502,7 +569,8 @@ def main():
         )
 
         # 診断出力(debug): 秒1回、各手のmedian後直線性と状態をコンソールへ出力する(§7.1)。
-        if debug_enabled and frame_count == 0:
+        if debug_enabled and now - last_pose_dbg >= 1.0:
+            last_pose_dbg = now
             def fmt_metrics(m: dict[str, float] | None) -> str:
                 if not m:
                     return "idx=-- mid=-- rng=-- pnk=--"
@@ -587,7 +655,7 @@ def main():
             break
 
     _stop_operation()
-    tracker.close()
+    detect_worker.stop()
     camera_manager.release()
     cv2.destroyAllWindows()
 
