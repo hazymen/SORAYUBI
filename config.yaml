@@ -5,8 +5,8 @@
 cameras:
   - id: 0
     name: "Built-in Camera"
-    width: 1280
-    height: 720
+    width: 1920
+    height: 1080
     fps: 30
     # 水平視野角(度)。正確な値があれば上書き。
     horizontal_fov_deg: 60.0
@@ -42,6 +42,8 @@ distances:
 
 # 手の実寸
 hand:
+  # 同時検出する手の数(両手方式: 2固定、design.md §2)
+  num_hands: 2
   # 深度推定の手がかり: 人差し指MCP(5)〜小指MCP(17)の実幅
   # メジャーで測った値を cm で指定（例: 8.5）。未指定の場合は palm_width_m を使用。
   palm_width_cm: 8.5
@@ -52,29 +54,32 @@ hand:
 
 # ポーズ判定
 gesture:
-  # 人差し指・中指の伸び判定閾値 (TIP-MCP距離 / 関節和)
+  # 人差し指・中指の伸び判定閾値 (TIP-MCP距離 / 関節和。medianフィルタ後の値で判定)
   straightness_threshold: 0.85
-  # 薬指・小指の曲がり判定閾値 (TIP-MCP距離 / 関節和)
-  curl_threshold: 0.70
-  # 親指開き判定: 親指先端(4)〜人差し指MCP(5)距離 / 手幅(5〜17)
-  # これ以上でドラッグポーズ。クリックポーズは親指の状態を判定に含めない
-  # (添え程度の開きでもクリックポーズ扱い)。0.6〜0.7はドラッグ判定には低すぎる
-  thumb_open_ratio: 0.90
-  # ポーズ確定デバウンス(新ポーズ連続フレーム数)
+  # 薬指・小指の曲がり判定閾値 (TIP-MCP距離 / 関節和。medianフィルタ後の値で判定)
+  curl_threshold: 0.75
+  # ポーズ確定デバウンス(新ポーズ連続フレーム数)。
+  # パー→グー遷移中に中間ポーズがデバウンス確定するとクリック不成立になる(§7.3)
   debounce_frames: 3
-  # 押し込み判定(クリックポーズ中の手の前後傾き=ピッチ角)
-  # 押し込みON: 基準角からこの角度以上奥へ傾ける
-  press_on_deg: 12.0
-  # 押し込みOFF: この角度以下へ戻すとクリック解除
-  press_off_deg: 6.0
-  # 押し込みONの連続フレーム数
+  # 指ratio(直線性)の短期medianフィルタ窓(フレーム数)。ジッタによる瞬間飛び対策
+  pose_median_window: 3
+  # コントロールハンドのトラッキング途切れ猶予(フレーム数)。
+  # この数以内の再検出ならパー認識/クリックキープの前提を保持する(§7.3)
+  control_lost_grace_frames: 3
+  # ドラッグ開始移動量閾値(平面実寸cm)。クリック判定キープ中の指し位置移動が
+  # この距離を超えるとドラッグ表示(§8)。スケール未確定時はドラッグ判定無効
+  drag_start_cm: 2.5
+  # --- 以下は旧方式(単手: 押し込み/親指開きドラッグ)の設定。使用停止・温存(§7.2) ---
+  thumb_open_ratio: 0.90
+  hold_straightness_threshold: 0.75
+  hold_curl_threshold: 0.85
+  press_on_deg: 81.0
+  press_off_deg: 73.0
   press_debounce_frames: 3
-  # 押し込み解除の連続フレーム数
   press_release_debounce_frames: 5
-  # ピッチ角偏差のEMA平滑化係数
-  pitch_alpha: 0.3
-  # 非押し込み中かつ偏差が press_off_deg 以下(静止時)のみ基準角を追従(0.0で無効)
-  press_reference_adapt_rate: 0.05
+  press_angle_alpha: 0.3
+  press_hold_angle_deg: 60.0
+  press_hold_middle_max_deg: 90.0
 
 # ウィンドウサイズ
 windows:
@@ -102,15 +107,15 @@ smoothing:
   width_alpha: 0.3
 
 # インタラクション
-# クリック・ドラッグ判定は gesture.* (ポーズ+押し込み) に集約され、
-# しきい値はここに存在しない(design.md §8)。
+# クリック・ドラッグ判定は両手方式(コントロールハンドのパー/グー + ポインティングハンド)に
+# 集約され、しきい値は gesture.* (control_lost_grace_frames / drag_start_cm)に存在する(design.md §8)。
 
 # 仮想平面(空中平面)モード
 # 'v' キーで実在平面モードと切替。カメラ光軸に垂直な仮想平面を指定距離に配置する。
 # 位置関係は「カメラ → 仮想平面 → 手」となり、手がカメラに近づくほど平面に
 # 近づく判定となる。Z キーで手の現在距離を平面距離に設定できる
 # (実在平面モードの Z 較正値と別に、モードごとに state_path へ自動保存)。
-# クリック・ドラッグ判定はポーズ+押し込みで実在平面モードと完全共通。
+# クリック・ドラッグ判定は両手ポーズで実在平面モードと完全共通。
 virtual_plane:
   # デフォルトの仮想平面までの距離(cm)。カメラからの絶対距離で指定。
   # Z/キー調整した距離は state_path のファイルに自動保存され、次回起動時に引き継がれる。
@@ -126,7 +131,7 @@ virtual_plane:
   state_path: virtual_plane.json
 
 # デバッグ表示 (Camera View にポーズ判定の生値を表示)
-debug: false
+debug: true
 
 # キャリブレーション保存ファイル (カメラIDが自動で付加される)
 calibration_path: calibration.json

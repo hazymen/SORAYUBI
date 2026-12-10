@@ -1,33 +1,25 @@
 """手のポーズ判定."""
 from __future__ import annotations
 
+from collections import deque
 from enum import Enum, auto
 
 import numpy as np
-
-from src.tracking.hand_tracker import HandTracker
 
 
 class HandPose(Enum):
     """手のポーズ種別 (design.md §7.1)."""
 
     NEUTRAL = auto()
-    CLICK_POSE = auto()
-    DRAG_POSE = auto()
+    POINTING = auto()  # 指しポーズ: 人差し指・中指伸び、薬指・小指曲がり(親指不問)
+    OPEN = auto()      # パー: 4指すべて伸び(コントロールハンドのデフォルト)
+    FIST = auto()      # グー: 4指すべて曲がり(クリック)
 
 
 class PoseGestureDetector:
-    """CLICK_POSE / DRAG_POSE / NEUTRAL の3ポーズを判定."""
+    """POINTING / OPEN / FIST / NEUTRAL の4ポーズを判定(1手につき1インスタンス)."""
 
-    INDEX_TIP_ID = HandTracker.INDEX_TIP_ID
-    INDEX_MCP_ID = 5
-    INDEX_PIP_ID = 6
-    INDEX_DIP_ID = 7
-
-    THUMB_TIP_ID = 4
-    PINKY_MCP_ID = 17
-
-    # (mcp, pip, dip, tip): 人差し指・中指は伸び、薬指・小指は曲がり判定に使用
+    # (mcp, pip, dip, tip): 判定に使用する4指
     FINGERS = [
         (5, 6, 7, 8),    # index
         (9, 10, 11, 12),   # middle
@@ -38,18 +30,30 @@ class PoseGestureDetector:
     def __init__(
         self,
         straightness_threshold: float = 0.85,
-        curl_threshold: float = 0.70,
-        thumb_open_ratio: float = 0.90,
+        curl_threshold: float = 0.75,
         debounce_frames: int = 3,
+        ratio_median_window: int = 3,
     ):
         self.straightness_threshold = straightness_threshold
         self.curl_threshold = curl_threshold
-        self.thumb_open_ratio = thumb_open_ratio
         self.debounce_frames = debounce_frames
+        # 指ratioの短期medianフィルタ窓。ランドマークのジッタによる瞬間飛び
+        # (伸びた指の値が瞬間的に下がる/曲がった指が瞬間的に上がる)を打ち消す。
+        self.ratio_median_window = max(1, int(ratio_median_window))
+        self._ratio_history: deque = deque(maxlen=self.ratio_median_window)
         self._state = HandPose.NEUTRAL
         self._counter = 0
-        # デバッグ表示用: 直近フレームの判定生値(design.md §9.1)
+        # デバッグ表示用: 直近フレームの判定値(medianフィルタ後、design.md §9.1)
         self.last_metrics: dict[str, float] | None = None
+
+    @classmethod
+    def from_config(cls, gesture_cfg: dict) -> "PoseGestureDetector":
+        return cls(
+            straightness_threshold=gesture_cfg["straightness_threshold"],
+            curl_threshold=gesture_cfg["curl_threshold"],
+            debounce_frames=gesture_cfg.get("debounce_frames", 3),
+            ratio_median_window=gesture_cfg.get("pose_median_window", 3),
+        )
 
     @staticmethod
     def _finger_straightness(
@@ -58,20 +62,19 @@ class PoseGestureDetector:
         pip_id: int,
         dip_id: int,
         tip_id: int,
-        image_width: int,
-        image_height: int,
     ) -> float:
-        def px(lid: int):
-            lm = landmarks[lid]
-            return np.array([lm[0] * image_width, lm[1] * image_height], dtype=np.float32)
+        """隣接関節ボーンの直線性 ratio = |TIP−MCP| / 関節和.
 
+        landmarks は world(メートル)・画像正規化座標のいずれでもよく、
+        比率のため座標系・スケールに依存しない。
+        """
         if not all(lid in landmarks for lid in (mcp_id, pip_id, dip_id, tip_id)):
             return 0.0
 
-        p_mcp = px(mcp_id)
-        p_pip = px(pip_id)
-        p_dip = px(dip_id)
-        p_tip = px(tip_id)
+        p_mcp = np.asarray(landmarks[mcp_id], dtype=float)
+        p_pip = np.asarray(landmarks[pip_id], dtype=float)
+        p_dip = np.asarray(landmarks[dip_id], dtype=float)
+        p_tip = np.asarray(landmarks[tip_id], dtype=float)
 
         total_length = float(np.linalg.norm(p_tip - p_mcp))
         segment_sum = (
@@ -79,90 +82,63 @@ class PoseGestureDetector:
             + float(np.linalg.norm(p_dip - p_pip))
             + float(np.linalg.norm(p_tip - p_dip))
         )
-        if segment_sum < 1.0:
+        if segment_sum < 1e-9:
             return 0.0
         return total_length / segment_sum
 
-    def _thumb_ratio(
-        self,
-        landmarks: dict[int, tuple],
-        image_width: int,
-        image_height: int,
-    ) -> float | None:
-        """親指の開き比: 親指先端(4)〜人差し指MCP(5)距離 / 手幅(5〜17)."""
-        if not all(lid in landmarks for lid in (self.THUMB_TIP_ID, self.INDEX_MCP_ID, self.PINKY_MCP_ID)):
-            return None
-
-        def px(lid: int):
-            lm = landmarks[lid]
-            return np.array([lm[0] * image_width, lm[1] * image_height], dtype=np.float32)
-
-        thumb_tip = px(self.THUMB_TIP_ID)
-        index_mcp = px(self.INDEX_MCP_ID)
-        pinky_mcp = px(self.PINKY_MCP_ID)
-        palm_scale = float(np.linalg.norm(index_mcp - pinky_mcp))
-        if palm_scale < 1.0:
-            return None
-        return float(np.linalg.norm(thumb_tip - index_mcp)) / palm_scale
-
-    def _raw_pose(
-        self,
-        landmarks: dict[int, tuple],
-        image_width: int,
-        image_height: int,
-    ) -> HandPose:
-        if self.INDEX_TIP_ID not in landmarks or self.INDEX_MCP_ID not in landmarks:
+    def _raw_pose(self, landmarks: dict[int, tuple]) -> HandPose:
+        required = [lid for finger in self.FINGERS for lid in finger]
+        if not all(lid in landmarks for lid in required):
             self.last_metrics = None
+            self._ratio_history.clear()
             return HandPose.NEUTRAL
 
-        index_ratio = self._finger_straightness(
-            landmarks, 5, 6, 7, 8, image_width, image_height,
+        ratios = tuple(
+            self._finger_straightness(landmarks, *finger) for finger in self.FINGERS
         )
-        middle_ratio = self._finger_straightness(
-            landmarks, 9, 10, 11, 12, image_width, image_height,
-        )
-        ring_ratio = self._finger_straightness(
-            landmarks, 13, 14, 15, 16, image_width, image_height,
-        )
-        pinky_ratio = self._finger_straightness(
-            landmarks, 17, 18, 19, 20, image_width, image_height,
-        )
-        thumb_ratio = self._thumb_ratio(landmarks, image_width, image_height)
+        # 直近 ratio_median_window フレームの中央値で判定(ジッタ対策)
+        self._ratio_history.append(ratios)
+        med = np.median(np.asarray(self._ratio_history), axis=0)
+        index_ratio, middle_ratio, ring_ratio, pinky_ratio = (float(v) for v in med)
         self.last_metrics = {
             "index": index_ratio,
             "middle": middle_ratio,
             "ring": ring_ratio,
             "pinky": pinky_ratio,
-            "thumb": thumb_ratio if thumb_ratio is not None else 0.0,
         }
 
-        # 人差し指・中指伸び かつ 薬指・小指曲がり がポーズの前提。
-        # 親指は判定に含めない(添え程度の開きでもクリックポーズ扱い、§7.1)。
-        base_pose = (
+        # 親指は判定に含めない(パーで自然に開く/グーで横に張り出すため
+        # 画像直線性判定が不安定、design.md §7.1)。
+        if (
+            index_ratio >= self.straightness_threshold
+            and middle_ratio >= self.straightness_threshold
+            and ring_ratio >= self.straightness_threshold
+            and pinky_ratio >= self.straightness_threshold
+        ):
+            return HandPose.OPEN
+        if (
+            index_ratio <= self.curl_threshold
+            and middle_ratio <= self.curl_threshold
+            and ring_ratio <= self.curl_threshold
+            and pinky_ratio <= self.curl_threshold
+        ):
+            return HandPose.FIST
+        if (
             index_ratio >= self.straightness_threshold
             and middle_ratio >= self.straightness_threshold
             and ring_ratio <= self.curl_threshold
             and pinky_ratio <= self.curl_threshold
-        )
-        if not base_pose:
-            return HandPose.NEUTRAL
-        # 親指を明確に開いた場合のみドラッグポーズ
-        if thumb_ratio is not None and thumb_ratio >= self.thumb_open_ratio:
-            return HandPose.DRAG_POSE
-        return HandPose.CLICK_POSE
+        ):
+            return HandPose.POINTING
+        return HandPose.NEUTRAL
 
-    def detect(
-        self,
-        landmarks: dict[int, tuple],
-        image_width: int,
-        image_height: int,
-    ) -> HandPose:
+    def detect(self, landmarks: dict[int, tuple]) -> HandPose:
         """デバウンス済みの確定ポーズを返す.
 
         生ポーズが現在の確定ポーズと異なるフレームを連続 debounce_frames 数えて
         切り替える（途切れたらカウントリセット、design.md §7.1）。
         """
-        raw = self._raw_pose(landmarks, image_width, image_height)
+        raw = self._raw_pose(landmarks)
         if raw == self._state:
             self._counter = 0
         else:
@@ -175,3 +151,4 @@ class PoseGestureDetector:
     def reset(self):
         self._state = HandPose.NEUTRAL
         self._counter = 0
+        self._ratio_history.clear()

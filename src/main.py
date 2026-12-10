@@ -31,9 +31,9 @@ from src.common import load_config
 from src.interaction.interaction_detector import InteractionDetector, InteractionState
 from src.interaction.smoother import EMASmoother, ScalarEMA
 from src.tracking.finger_3d import Finger3DEstimator
+from src.tracking.hand_roles import HandRoleTracker
 from src.tracking.hand_tracker import HandTracker
-from src.tracking.pose_gesture import HandPose, PoseGestureDetector
-from src.tracking.press_gesture import PressDetector
+from src.tracking.pose_gesture import HandPose
 from src.ui.overlay import draw_side_view, draw_tracking_overlay
 from src.ui.screen_view import ScreenView
 
@@ -58,33 +58,15 @@ def setup_estimator(calibration: SurfaceCalibration, config: dict, palm_width_m:
     )
 
 
-def setup_gesture_detector(config: dict) -> PoseGestureDetector:
-    gesture_cfg = config["gesture"]
-    return PoseGestureDetector(
-        straightness_threshold=gesture_cfg["straightness_threshold"],
-        curl_threshold=gesture_cfg["curl_threshold"],
-        thumb_open_ratio=gesture_cfg.get("thumb_open_ratio", 0.70),
-        debounce_frames=gesture_cfg["debounce_frames"],
-    )
-
-
-def setup_press_detector(config: dict) -> PressDetector:
-    gesture_cfg = config["gesture"]
-    return PressDetector(
-        press_on_deg=gesture_cfg.get("press_on_deg", 12.0),
-        press_off_deg=gesture_cfg.get("press_off_deg", 6.0),
-        press_debounce_frames=gesture_cfg.get("press_debounce_frames", 3),
-        release_debounce_frames=gesture_cfg.get("press_release_debounce_frames", 5),
-        pitch_alpha=gesture_cfg.get("pitch_alpha", 0.3),
-        reference_adapt_rate=gesture_cfg.get("press_reference_adapt_rate", 0.05),
-    )
-
-
 def setup_interaction_detector(
-    config: dict, unit_mode: bool = False, virtual_mode: bool = False
+    config: dict,
+    unit_mode: bool = False,
+    virtual_mode: bool = False,
+    plane_size_m: tuple[float, float] | None = None,
 ) -> InteractionDetector:
-    """状態機械(距離非依存)を生成。距離はカーソル表示ゲートのみに使用(design.md §8)."""
+    """状態機械(距離非依存)を生成。距離はカーソル表示ゲートとドラッグ閾値の実寸換算のみに使用(design.md §8)."""
     dist_cfg = config["distances"]
+    drag_start_m = config["gesture"].get("drag_start_cm", 2.5) / 100.0
     if virtual_mode:
         virtual_cfg = config.get("virtual_plane", {})
         # 仮想平面モードは「カメラ→平面→手」。しきい値は「平面の奥側の距離」
@@ -92,15 +74,27 @@ def setup_interaction_detector(
         return InteractionDetector(
             cursor_enable_m=virtual_cfg.get("cursor_enable_cm", dist_cfg["cursor_enable_cm"]) / 100.0,
             far_side=True,
+            drag_start_m=drag_start_m,
+            plane_size_m=plane_size_m,
         )
     if unit_mode:
-        # スケール未確定時は単位スケール距離でカーソル表示ゲートのみ運用
+        # スケール未確定時は単位スケール距離でカーソル表示ゲートのみ運用。
+        # 平面実寸が不明のためドラッグ移動量判定は無効(design.md §8)
         return InteractionDetector(
             cursor_enable_m=dist_cfg["calibration_cursor_enable_unit"],
         )
     return InteractionDetector(
         cursor_enable_m=dist_cfg["cursor_enable_cm"] / 100.0,
+        drag_start_m=drag_start_m,
+        plane_size_m=plane_size_m,
     )
+
+
+def _plane_size_m(calibration: SurfaceCalibration) -> tuple[float, float] | None:
+    """ドラッグ閾値の平面実寸換算用サイズ. スケール未確定時は None."""
+    if calibration.is_ready:
+        return (calibration.plane_width_m, calibration.plane_height_m)
+    return None
 
 
 def _is_arrow_key(key_raw: int, direction: str) -> bool:
@@ -197,7 +191,7 @@ def heal_loaded_calibration(
         print(f"WARNING: loaded calibration surface distance "
               f"{calibration.plane_distance_cam*100:.0f}cm is outside valid range "
               f"({dist_cfg['surface_min_cm']:.0f}-{dist_cfg['surface_max_cm']:.0f}cm). "
-              f"Scale reset. Make CLICK pose near the surface and push forward to re-calibrate.")
+              f"Scale reset. Point near the surface and make FIST with the control hand to re-calibrate.")
         calibration.scale = 0.0
         calibration.l_px_at_touch = 0.0
         calibration._update_derived()
@@ -276,7 +270,7 @@ def main():
     K = _get_camera_matrix(profile)
 
     model_path = ROOT / "models" / "hand_landmarker.task"
-    tracker = HandTracker(model_path)
+    tracker = HandTracker(model_path, num_hands=int(config["hand"].get("num_hands", 2)))
 
     calibration = load_or_init_calibration(cap, config, calib_path, profile, K)
     calibration = heal_loaded_calibration(calibration, config, calib_path)
@@ -298,9 +292,11 @@ def main():
               f"(improves absolute-depth / virtual plane accuracy)")
 
     estimator = setup_estimator(calibration, config, palm_width_m=current_palm_width_m)
-    gesture_detector = setup_gesture_detector(config)
-    press_detector = setup_press_detector(config)
-    interaction_detector = setup_interaction_detector(config, unit_mode=not calibration.is_ready)
+    role_tracker = HandRoleTracker(config["gesture"])
+    interaction_detector = setup_interaction_detector(
+        config, unit_mode=not calibration.is_ready,
+        plane_size_m=_plane_size_m(calibration),
+    )
     debug_enabled = bool(config.get("debug", False))
 
     cursor_smoother = EMASmoother(alpha=config["smoothing"]["cursor_alpha"])
@@ -312,7 +308,8 @@ def main():
     side_win = win_cfg.get("side", {"width": 480, "height": 270})
     screen_view = ScreenView(width=screen_win["width"], height=screen_win["height"])
 
-    cv2.namedWindow("Camera View")
+    # カメラウィンドウは WINDOW_NORMAL でユーザーリサイズ可能(初期サイズは config)
+    cv2.namedWindow("Camera View", cv2.WINDOW_NORMAL)
     cv2.namedWindow("Screen View")
     cv2.namedWindow("Side View")
     cv2.resizeWindow("Camera View", camera_win["width"], camera_win["height"])
@@ -356,14 +353,15 @@ def main():
         estimator.set_calibration(active_calibration)
         if virtual_mode:
             interaction_detector = setup_interaction_detector(
-                config, unit_mode=False, virtual_mode=True
+                config, unit_mode=False, virtual_mode=True,
+                plane_size_m=_plane_size_m(virtual_calibration),
             )
         else:
             interaction_detector = setup_interaction_detector(
-                config, unit_mode=not calibration.is_ready
+                config, unit_mode=not calibration.is_ready,
+                plane_size_m=_plane_size_m(calibration),
             )
-        gesture_detector.reset()
-        press_detector.reset()
+        role_tracker.reset()
         cursor_smoother.reset()
         distance_smoother.reset()
 
@@ -415,10 +413,10 @@ def main():
         save_distance_cm(virtual_state_path, virtual_distance_cm, touch=virtual_touch)
         estimator.set_calibration(virtual_calibration)
         interaction_detector = setup_interaction_detector(
-            config, unit_mode=False, virtual_mode=True
+            config, unit_mode=False, virtual_mode=True,
+            plane_size_m=_plane_size_m(virtual_calibration),
         )
-        gesture_detector.reset()
-        press_detector.reset()
+        role_tracker.reset()
         cursor_smoother.reset()
         distance_smoother.reset()
         print(f"Virtual plane set to hand distance: {virtual_distance_cm:.1f}cm (saved)")
@@ -430,6 +428,7 @@ def main():
     pending_scale_calibration = False
     pending_virtual_calibration = False
     pending_message_shown = False
+    was_pointing = False
 
     profile = camera_manager.current_profile
 
@@ -437,10 +436,11 @@ def main():
     print("Keys: q=quit | c=next camera | m=manual corners | z=re-calibrate scale")
     print("      v=surface/virtual plane mode | Up/Down(+/-)=virtual distance | R=reset distance")
     print("      (virtual plane mode: z sets plane distance to hand distance)")
-    print("Poses: CLICK = index+middle extended, thumb closed (push hand forward to click)")
-    print("       DRAG = from CLICK pose, open thumb (move hand to drag)")
+    print("Two-hand control: POINT with one hand, OPEN palm with the other (control hand)")
+    print("       CLICK = make FIST with the control hand (release: OPEN palm)")
+    print("       DRAG = keep FIST and move the pointing hand")
     if not calibration.is_ready:
-        print("Scale not calibrated. Make CLICK pose near the surface and push forward to auto-calibrate.")
+        print("Scale not calibrated. Point near the surface and make FIST with the control hand to auto-calibrate.")
 
     while True:
         ok, frame = cap.read()
@@ -455,14 +455,11 @@ def main():
             fps_update_time = now
 
         hands, hands_world = tracker.detect(frame)
-        landmarks = hands[0] if hands else None
-        world_landmarks = hands_world[0] if hands_world else None
+        roles = role_tracker.update(hands, hands_world)
+        pointing_present = roles.pointing_landmarks is not None
         estimation = None
         cursor_norm = None
         distance_plane = None
-        pose = HandPose.NEUTRAL
-        pressed = False
-        press_delta_deg: float | None = None
         cursor_enabled = False
 
         dist_cfg = config["distances"]
@@ -475,17 +472,15 @@ def main():
                 and dist_cfg["surface_min_cm"] / 100.0 <= calibration.plane_distance_cam <= dist_cfg["surface_max_cm"] / 100.0
             )
 
-        if landmarks is not None:
-            # ポーズ・押し込み判定は距離推定の成功に依存させない(推定が
-            # 一時的に失敗してもポーズ状態と押し込み基準角を保持する)。
-            pose = gesture_detector.detect(landmarks, width, height)
-            if pose == HandPose.CLICK_POSE:
-                pressed = press_detector.update(world_landmarks)
-                press_delta_deg = press_detector.delta_deg
-            else:
-                press_detector.reset()
+        # ポインティングハンドの再検出時は平滑化値をリセット(古い位置へのグライド防止)
+        if pointing_present and not was_pointing:
+            cursor_smoother.reset()
+            distance_smoother.reset()
+        was_pointing = pointing_present
 
-            estimation = estimator.estimate(landmarks, width, height)
+        if pointing_present:
+            # 深度推定・距離②③・手幅・カーソルはすべてポインティングハンド基準(§2)
+            estimation = estimator.estimate(roles.pointing_landmarks, width, height)
             if estimation is not None:
                 smoothed_cursor = cursor_smoother.update(estimation["cursor_norm"])
                 cursor_norm = (float(smoothed_cursor[0]), float(smoothed_cursor[1]))
@@ -494,10 +489,28 @@ def main():
                 # カーソル表示ゲート(仮想平面モードは「平面の奥側の距離」基準)。判定自体は距離非依存。
                 cursor_enabled = interaction_detector.is_cursor_enabled(distance_plane)
 
-        # 手消失時は pose=None で即 IDLE。推定失敗してもポーズ状態は維持される。
+        # コントロールハンドのポーズで状態更新。グー確定時にポインティングハンドが
+        # 映っていない場合はクリック不成立(§7.3)。
         state = interaction_detector.update(
-            pose if landmarks is not None else None, pressed, cursor_norm,
+            roles.control_pose,
+            control_lost=roles.control_lost,
+            control_reset=roles.control_reset,
+            pointing_present=pointing_present,
+            cursor_norm=cursor_norm,
         )
+
+        # 診断出力(debug): 秒1回、各手のmedian後直線性と状態をコンソールへ出力する。
+        # 遠距離でパー/グー/指しポーズが成立しない事象の閾値調整用データ取得(§7.1)。
+        if debug_enabled and frame_count == 0:
+            def fmt_metrics(m: dict[str, float] | None) -> str:
+                if not m:
+                    return "idx=-- mid=-- rng=-- pnk=--"
+                return (f"idx={m['index']:.2f} mid={m['middle']:.2f} "
+                        f"rng={m['ring']:.2f} pnk={m['pinky']:.2f}")
+            ctrl_name = roles.control_pose.name if roles.control_pose is not None else "NONE"
+            print(f"POSEDBG state={state.name} ctrl_pose={ctrl_name} "
+                  f"pointing[{fmt_metrics(roles.pointing_metrics)}] "
+                  f"ctrl[{fmt_metrics(roles.control_metrics)}]")
 
         # zキー押下後の待ち較正(仮想平面モード): 手の現在距離を平面距離に設定
         if pending_virtual_calibration and virtual_mode:
@@ -508,7 +521,7 @@ def main():
                     print(f"Virtual plane calibration failed: {e}")
                 pending_virtual_calibration = False
                 pending_message_shown = False
-            elif landmarks is not None and estimation is None:
+            elif pointing_present and estimation is None:
                 if not pending_message_shown:
                     print("Hand detected but 3D estimation failed. Adjust hand pose.")
                     pending_message_shown = True
@@ -526,8 +539,11 @@ def main():
                     if pw_source == "calibrated":
                         print(f"Estimated palm width: {current_palm_width_m*100:.1f}cm (saved to calibration)")
                     estimator = setup_estimator(calibration, config, palm_width_m=current_palm_width_m)
-                    interaction_detector = setup_interaction_detector(config, unit_mode=False)
-                    press_detector.reset()
+                    interaction_detector = setup_interaction_detector(
+                        config, unit_mode=False,
+                        plane_size_m=_plane_size_m(calibration),
+                    )
+                    role_tracker.reset()
                     cursor_smoother.reset()
                     distance_smoother.reset()
                     estimator.reset()
@@ -540,7 +556,7 @@ def main():
                     print(f"Scale calibration failed: {e}")
                     pending_scale_calibration = False
                     pending_message_shown = False
-            elif landmarks is not None and estimation is None:
+            elif pointing_present and estimation is None:
                 if not pending_message_shown:
                     print("Hand detected but 3D estimation failed. Adjust hand pose.")
                     pending_message_shown = True
@@ -548,9 +564,8 @@ def main():
                 print("Waiting for hand detection to calibrate...")
                 pending_message_shown = True
 
-        # 実スケール未確定時は押し込みON+近接で自動較正(実在平面モードのみ、§5.2-A)。
-        # 押し込み1回につき1回だけ、押し込みON瞬間の平滑化距離でスナップショット判定する
-        # (押し込み中の傾きで距離推定が変わるため、持続判定ではなく瞬間値を使用)。
+        # 実スケール未確定時はクリック判定成立+指先近接で自動較正(実在平面モードのみ、§5.2-A)。
+        # クリック1回につき1回だけ、成立瞬間の平滑化距離でスナップショット判定する。
         elif not virtual_mode and not calibration.is_ready and state == InteractionState.CLICK:
             if not calibration_click_reported:
                 calibration_click_reported = True
@@ -563,7 +578,11 @@ def main():
                         if pw_source == "calibrated":
                             print(f"Estimated palm width: {current_palm_width_m*100:.1f}cm (saved to calibration)")
                         estimator = setup_estimator(calibration, config, palm_width_m=current_palm_width_m)
-                        interaction_detector = setup_interaction_detector(config, unit_mode=False)
+                        interaction_detector = setup_interaction_detector(
+                            config, unit_mode=False,
+                            plane_size_m=_plane_size_m(calibration),
+                        )
+                        role_tracker.reset()
                         cursor_smoother.reset()
                         distance_smoother.reset()
                         estimator.reset()
@@ -572,44 +591,59 @@ def main():
                     except Exception as e:
                         print(f"Scale calibration failed: {e}")
                 else:
-                    print("Press ignored for calibration: not close enough to the surface. "
-                          "Move closer and press again.")
+                    print("Click ignored for calibration: not close enough to the surface. "
+                          "Move closer and click again.")
         elif state != InteractionState.CLICK:
-            # 押し込み解除で次回の押し込み較正を再有効化
+            # クリック解除で次回の較正を再有効化
             calibration_click_reported = False
 
         hint_text = ""
         if not virtual_mode and not calibration.is_ready:
-            if landmarks is None:
-                hint_text = "Show hand to calibrate"
-            elif pose != HandPose.CLICK_POSE:
-                hint_text = "CLICK POSE: extend index+middle, curl others"
+            if not pointing_present:
+                hint_text = "Show both hands: POINT with one hand"
+            elif roles.control_pose != HandPose.OPEN:
+                hint_text = "OPEN palm with the other hand (control hand)"
             elif estimation is None:
-                hint_text = "Adjust hand pose (depth estimation failed)"
+                hint_text = "Adjust pointing hand pose (depth estimation failed)"
             elif state != InteractionState.CLICK:
-                hint_text = "Near surface, push hand forward to calibrate"
+                hint_text = "Near surface, make FIST with the control hand to calibrate"
 
         active_calibration = virtual_calibration if virtual_mode else calibration
+        detected_hands = []
+        for lm in hands:
+            if roles.pointing_landmarks is not None and lm is roles.pointing_landmarks:
+                label = "POINT"
+            elif roles.control_landmarks is not None and lm is roles.control_landmarks:
+                label = "CONTROL"
+            else:
+                label = ""
+            detected_hands.append((lm, label))
+        ctrl_label = (
+            roles.control_pose.name if roles.control_pose is not None else "NONE"
+        )
         camera_view = draw_tracking_overlay(
-            frame, active_calibration, landmarks, estimation, state, pose, fps,
+            frame, active_calibration, detected_hands, estimation, state,
+            roles.control_pose, fps,
             profile_name=profile.name, hint_text=hint_text,
             smoothed_distance_plane_m=distance_plane,
             mode_label="VIRTUAL PLANE" if virtual_mode else "SURFACE",
             virtual_distance_cm=virtual_distance_cm if virtual_mode else None,
-            press_delta_deg=press_delta_deg,
-            debug_metrics=gesture_detector.last_metrics if debug_enabled else None,
+            debug_metrics={
+                "pointing": roles.pointing_metrics,
+                "control": roles.control_metrics,
+            } if debug_enabled else None,
         )
         # カーソル表示: 非操作中(IDLE/ARMED)は距離ゲート準拠、操作中(CLICK/DRAG)は
-        # ポーズベースのため距離に係わらず常時表示。CLICK中は押し込み開始位置で固定(§2)。
-        if state == InteractionState.CLICK and interaction_detector.click_norm is not None:
-            render_cursor: tuple[float, float] | None = interaction_detector.click_norm
-        elif state in (InteractionState.CLICK, InteractionState.DRAG):
+        # ポーズベースのため距離に係わらず常時表示。カーソルは押し込み固定せず
+        # ポインティングハンドに常時追従する(§8)。
+        if state in (InteractionState.CLICK, InteractionState.DRAG):
             render_cursor = cursor_norm
         else:
             render_cursor = cursor_norm if cursor_enabled else None
         screen_canvas = screen_view.render(
             render_cursor, state, distance_plane, fps,
             mode_label="VIRTUAL PLANE" if virtual_mode else "",
+            control_label=ctrl_label,
         )
         side_canvas = draw_side_view(side_win["width"], side_win["height"], estimation, state)
 
@@ -633,7 +667,7 @@ def main():
                 print("Position: camera -> plane -> hand. Move your hand closer to the camera to approach the plane.")
                 print("Press 'z' to set the plane distance to your hand's current distance.")
                 if calibration.palm_width_m_est <= 0.0:
-                    print("Tip: run surface scale calibration once (CLICK pose + push at the wall) to "
+                    print("Tip: run surface scale calibration once (point + FIST at the wall) to "
                           "auto-tune palm width for more accurate virtual-plane depth.")
             else:
                 print("Surface (real plane) mode")
@@ -656,9 +690,11 @@ def main():
             calibration = heal_loaded_calibration(calibration, config, calib_path)
             current_palm_width_m, _ = _get_palm_width_for_estimator(calibration, config)
             estimator = setup_estimator(calibration, config, palm_width_m=current_palm_width_m)
-            interaction_detector = setup_interaction_detector(config, unit_mode=not calibration.is_ready)
-            gesture_detector.reset()
-            press_detector.reset()
+            interaction_detector = setup_interaction_detector(
+                config, unit_mode=not calibration.is_ready,
+                plane_size_m=_plane_size_m(calibration),
+            )
+            role_tracker.reset()
             cursor_smoother.reset()
             distance_smoother.reset()
             estimator.reset()
@@ -678,17 +714,16 @@ def main():
                 calibration.save(calib_path)
                 estimator = setup_estimator(calibration, config, palm_width_m=current_palm_width_m)
                 interaction_detector = setup_interaction_detector(config, unit_mode=True)
-                gesture_detector.reset()
-                press_detector.reset()
+                role_tracker.reset()
                 cursor_smoother.reset()
                 distance_smoother.reset()
                 estimator.reset()
                 screen_view.reset()
                 calibration_click_reported = False
-                print("Corner calibration updated. Make CLICK pose near the surface and push forward to calibrate scale.")
+                print("Corner calibration updated. Point near the surface and make FIST with the control hand to calibrate scale.")
         elif key == ord("z"):
             if virtual_mode:
-                # 仮想平面モード: 次の手検出フレームで手の距離を平面距離に設定
+                # 仮想平面モード: 次のポインティングハンド検出フレームで手の距離を平面距離に設定
                 pending_virtual_calibration = True
                 pending_message_shown = False
                 print("z pressed: virtual plane distance will be set to the hand distance on next hand detection.")

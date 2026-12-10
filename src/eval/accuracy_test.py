@@ -19,9 +19,8 @@ from src.common import load_config
 from src.interaction.interaction_detector import InteractionDetector, InteractionState
 from src.interaction.smoother import EMASmoother, ScalarEMA
 from src.tracking.finger_3d import Finger3DEstimator
+from src.tracking.hand_roles import HandRoleTracker
 from src.tracking.hand_tracker import HandTracker
-from src.tracking.pose_gesture import HandPose, PoseGestureDetector
-from src.tracking.press_gesture import PressDetector
 from src.ui.screen_view import ScreenView
 
 
@@ -51,8 +50,8 @@ def run_accuracy_test():
         raise RuntimeError(f"Calibration scale not set: {calib_path}")
 
     model_path = ROOT / "models" / "hand_landmarker.task"
-    tracker = HandTracker(model_path)
     hand_cfg = config["hand"]
+    tracker = HandTracker(model_path, num_hands=int(hand_cfg.get("num_hands", 2)))
     palm_width_m = hand_cfg.get("palm_width_cm", hand_cfg["palm_width_m"] * 100.0) / 100.0
     smoothing_cfg = config.get("smoothing", {})
     estimator = Finger3DEstimator(
@@ -64,23 +63,13 @@ def run_accuracy_test():
         width_window=smoothing_cfg.get("width_window", 7),
         width_outlier_ratio=smoothing_cfg.get("width_outlier_ratio", 0.20),
     )
-    gesture_detector = PoseGestureDetector(
-        straightness_threshold=config["gesture"]["straightness_threshold"],
-        curl_threshold=config["gesture"]["curl_threshold"],
-        thumb_open_ratio=config["gesture"].get("thumb_open_ratio", 0.70),
-        debounce_frames=config["gesture"]["debounce_frames"],
-    )
-    press_detector = PressDetector(
-        press_on_deg=config["gesture"].get("press_on_deg", 12.0),
-        press_off_deg=config["gesture"].get("press_off_deg", 6.0),
-        press_debounce_frames=config["gesture"].get("press_debounce_frames", 3),
-        release_debounce_frames=config["gesture"].get("press_release_debounce_frames", 5),
-        pitch_alpha=config["gesture"].get("pitch_alpha", 0.3),
-        reference_adapt_rate=config["gesture"].get("press_reference_adapt_rate", 0.05),
-    )
-    # 判定はポーズ+押し込み(距離非依存)。距離はカーソル表示ゲートのみ。
+    role_tracker = HandRoleTracker(config["gesture"])
+    calibration_plane = (calibration.plane_width_m, calibration.plane_height_m)
+    # 判定は両手ポーズ(距離非依存)。距離はカーソル表示ゲートとドラッグ閾値換算のみ。
     interaction_detector = InteractionDetector(
         cursor_enable_m=config["distances"]["cursor_enable_cm"] / 100.0,
+        drag_start_m=config["gesture"].get("drag_start_cm", 2.5) / 100.0,
+        plane_size_m=calibration_plane,
     )
     cursor_smoother = EMASmoother(alpha=config["smoothing"]["cursor_alpha"])
     distance_smoother = ScalarEMA(alpha=config["smoothing"]["height_alpha"])
@@ -125,23 +114,21 @@ def run_accuracy_test():
             if not ok:
                 continue
             hands, hands_world = tracker.detect(frame)
-            if hands:
-                landmarks = hands[0]
-                world_landmarks = hands_world[0] if hands_world else None
-                est = estimator.estimate(landmarks, int(cap.get(3)), int(cap.get(4)))
+            roles = role_tracker.update(hands, hands_world)
+            w = int(cap.get(3))
+            h = int(cap.get(4))
+            pointing_present = roles.pointing_landmarks is not None
+            if pointing_present:
+                est = estimator.estimate(roles.pointing_landmarks, w, h)
                 if est is not None:
-                    pose = gesture_detector.detect(landmarks, int(cap.get(3)), int(cap.get(4)))
-                    pressed = False
-                    if pose == HandPose.CLICK_POSE:
-                        pressed = press_detector.update(world_landmarks)
-                    else:
-                        press_detector.reset()
                     smoothed_cursor = cursor_smoother.update(est["cursor_norm"])
                     smoothed_dist = distance_smoother.update(est["distance_plane_m"])
                     state = interaction_detector.update(
-                        pose,
-                        pressed,
-                        (float(smoothed_cursor[0]), float(smoothed_cursor[1])),
+                        roles.control_pose,
+                        control_lost=roles.control_lost,
+                        control_reset=roles.control_reset,
+                        pointing_present=True,
+                        cursor_norm=(float(smoothed_cursor[0]), float(smoothed_cursor[1])),
                     )
                     samples.append({
                         "target_nx": target[0],

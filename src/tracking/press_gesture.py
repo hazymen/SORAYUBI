@@ -1,4 +1,4 @@
-"""押し込み動作(手のピッチ角変化)の検出 (design.md §7.2)."""
+"""押し込み動作(人差し指の関節屈曲角)の検出 (design.md §7.2)."""
 from __future__ import annotations
 
 import numpy as np
@@ -6,87 +6,100 @@ import numpy as np
 from src.interaction.smoother import ScalarEMA
 
 WRIST_ID = 0
-MIDDLE_MCP_ID = 9
+INDEX_MCP_ID = 5
+INDEX_PIP_ID = 6
+INDEX_DIP_ID = 7
+INDEX_TIP_ID = 8
 
 
 class PressDetector:
-    """クリックポーズ中の手の前後傾き(ピッチ角)から押し込みを判定.
+    """クリックポーズ中の人差し指の第1〜3関節の屈曲角合計から押し込みを判定.
 
-    world landmarks(手中心原点・メートル)の手首(0)→中指MCP(9)ベクトルから
-    ピッチ角を算出し、基準角からの偏差をヒステリシス+デバウンスで判定する。
-    距離推定(§6)に依存しないため、手の傾きによる手幅崩れ・深度誤差の影響を受けない。
+    world landmarks(手中心原点・メートル)の人差し指ボーン
+    手首(0)→MCP(5)→PIP(6)→DIP(7)→TIP(8) の MCP・PIP・DIP 各関節の屈曲角を
+    合計し、ヒステリシス+デバウンスで判定する。角度はスケール不変のため
+    距離推定(§6)に依存せず、手幅崩れ・深度誤差の影響を受けない。
     """
 
     def __init__(
         self,
-        press_on_deg: float = 12.0,
-        press_off_deg: float = 6.0,
+        press_on_deg: float = 90.0,
+        press_off_deg: float = 60.0,
         press_debounce_frames: int = 3,
         release_debounce_frames: int = 5,
-        pitch_alpha: float = 0.3,
-        reference_adapt_rate: float = 0.05,
+        angle_alpha: float = 0.3,
     ):
-        if not 0.0 <= press_off_deg < press_on_deg <= 180.0:
-            raise ValueError("press thresholds must satisfy 0 <= press_off < press_on <= 180")
+        if not 0.0 <= press_off_deg < press_on_deg <= 270.0:
+            raise ValueError("press thresholds must satisfy 0 <= press_off < press_on <= 270")
         self.press_on_deg = press_on_deg
         self.press_off_deg = press_off_deg
         self.press_debounce_frames = max(1, press_debounce_frames)
         self.release_debounce_frames = max(1, release_debounce_frames)
-        self.reference_adapt_rate = reference_adapt_rate
-        self._delta_ema = ScalarEMA(alpha=pitch_alpha)
-        self._reference_deg: float | None = None
+        self._angle_ema = ScalarEMA(alpha=angle_alpha)
         self.pressed = False
-        # 表示用: 直近の基準角からの偏差(deg)
-        self.delta_deg: float | None = None
+        # 表示用: 直近の関節屈曲角合計(deg)
+        self.angle_deg: float | None = None
         self._on_counter = 0
         self._off_counter = 0
 
     @staticmethod
-    def _wrap_deg(angle: float) -> float:
-        """角度差を [-180, 180) に折り返す."""
-        return (angle + 180.0) % 360.0 - 180.0
+    def _joint_angle_deg(v1: np.ndarray, v2: np.ndarray) -> float | None:
+        """2ベクトル間の屈曲角(deg)。いずれかが零ベクトルなら None."""
+        n1 = float(np.linalg.norm(v1))
+        n2 = float(np.linalg.norm(v2))
+        if n1 < 1e-9 or n2 < 1e-9:
+            return None
+        cosang = float(np.dot(v1, v2)) / (n1 * n2)
+        return float(np.degrees(np.arccos(np.clip(cosang, -1.0, 1.0))))
 
     @staticmethod
-    def pitch_deg(world_landmarks: dict[int, tuple] | None) -> float | None:
-        """手首(0)→中指MCP(9)ベクトルのピッチ角(deg)を算出.
+    def curl_deg(
+        world_landmarks: dict[int, tuple] | None,
+        finger_ids: tuple[int, int, int, int] = (
+            INDEX_MCP_ID, INDEX_PIP_ID, INDEX_DIP_ID, INDEX_TIP_ID,
+        ),
+    ) -> float | None:
+        """手指の第3(MCP)・第2(PIP)・第1(DIP)関節の屈曲角の合計(deg)を算出.
 
-        手面が像面に平行で手指が上向きのとき 0deg、手首を支点に手指を奥へ
-        傾けると角度が増える。手指下向き姿勢でも ±180deg 境界を跨ぐ回転は
-        偏差の折り返し補正(_wrap_deg)で追える。
+        finger_ids は (MCP, PIP, DIP, TIP) のランドマークID。MCP 関節角の
+        基準方向には手首(0)を使う。指を伸ばした姿勢で 0deg 近く、
+        各関節が曲がるほど増える。
         """
         if world_landmarks is None:
             return None
-        if WRIST_ID not in world_landmarks or MIDDLE_MCP_ID not in world_landmarks:
+        mcp_id, pip_id, dip_id, tip_id = finger_ids
+        ids = (WRIST_ID, mcp_id, pip_id, dip_id, tip_id)
+        if not all(lid in world_landmarks for lid in ids):
             return None
-        wrist = world_landmarks[WRIST_ID]
-        mcp = world_landmarks[MIDDLE_MCP_ID]
-        dz = float(mcp[2]) - float(wrist[2])
-        dy = float(mcp[1]) - float(wrist[1])
-        if abs(dz) < 1e-9 and abs(dy) < 1e-9:
+        wrist = np.asarray(world_landmarks[WRIST_ID], dtype=float)
+        mcp = np.asarray(world_landmarks[mcp_id], dtype=float)
+        pip = np.asarray(world_landmarks[pip_id], dtype=float)
+        dip = np.asarray(world_landmarks[dip_id], dtype=float)
+        tip = np.asarray(world_landmarks[tip_id], dtype=float)
+        a_mcp = PressDetector._joint_angle_deg(mcp - wrist, pip - mcp)
+        a_pip = PressDetector._joint_angle_deg(pip - mcp, dip - pip)
+        a_dip = PressDetector._joint_angle_deg(dip - pip, tip - dip)
+        if a_mcp is None or a_pip is None or a_dip is None:
             return None
-        return float(np.degrees(np.arctan2(dz, -dy)))
+        return a_mcp + a_pip + a_dip
 
     def update(self, world_landmarks: dict[int, tuple] | None) -> bool:
         """押し込み判定を1フレーム更新し、押し込み状態を返す.
 
-        クリックポーズ(ARMED)中のみ呼び出す前提。CLICK_POSE 確立後の最初の
-        有効サンプルで基準角を取得する。world landmarks が欠損したフレームは
-        押し込みでない方向にカウントする。
+        クリックポーズ(ARMED)中のみ呼び出す前提。world landmarks が欠損した
+        フレームは押し込みでない方向にカウントする。
         """
-        pitch = self.pitch_deg(world_landmarks)
-        if pitch is None:
+        angle = self.curl_deg(world_landmarks)
+        if angle is None:
             self._miss_frame()
             return self.pressed
 
-        if self._reference_deg is None:
-            self._reference_deg = pitch
-        raw_delta = self._wrap_deg(pitch - self._reference_deg)
-        delta = self._delta_ema.update(raw_delta)
-        self.delta_deg = delta
+        angle = self._angle_ema.update(angle)
+        self.angle_deg = angle
 
         if self.pressed:
-            # 押し込み中は基準角を凍結し、戻しのみ判定
-            if delta <= self.press_off_deg:
+            # 押し込み中: press_off_deg 以下へ戻すと解除
+            if angle <= self.press_off_deg:
                 self._off_counter += 1
                 if self._off_counter >= self.release_debounce_frames:
                     self.pressed = False
@@ -94,20 +107,13 @@ class PressDetector:
             else:
                 self._off_counter = 0
         else:
-            if delta >= self.press_on_deg:
+            if angle >= self.press_on_deg:
                 self._on_counter += 1
                 if self._on_counter >= self.press_debounce_frames:
                     self.pressed = True
                     self._on_counter = 0
             else:
                 self._on_counter = 0
-                if self.reference_adapt_rate > 0.0 and delta <= self.press_off_deg:
-                    # 基準角の追従は「明確に静止しているとき」に限定する。
-                    # press_off〜press_on の帯で追従すると、ゆっくり押し込んでも
-                    # 基準が追従してしまいONにならない(design.md §7.2)。
-                    self._reference_deg = self._wrap_deg(
-                        self._reference_deg + self.reference_adapt_rate * delta
-                    )
         return self.pressed
 
     def _miss_frame(self) -> None:
@@ -121,9 +127,8 @@ class PressDetector:
             self._on_counter = 0
 
     def reset(self):
-        self._delta_ema.reset()
-        self._reference_deg = None
+        self._angle_ema.reset()
         self.pressed = False
-        self.delta_deg = None
+        self.angle_deg = None
         self._on_counter = 0
         self._off_counter = 0

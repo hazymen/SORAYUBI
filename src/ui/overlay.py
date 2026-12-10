@@ -19,13 +19,19 @@ HAND_CONNECTIONS = [
     (5, 9), (9, 13), (13, 17),
 ]
 
+ROLE_COLORS = {
+    "POINT": (0, 255, 0),
+    "CONTROL": (255, 255, 0),
+}
+
 
 def draw_hand_skeleton(
     frame: np.ndarray,
     landmarks: dict[int, tuple],
     color: tuple = (0, 255, 0),
+    role_label: str = "",
 ) -> np.ndarray:
-    """手ランドマークと骨格を描画."""
+    """手ランドマークと骨格を描画. role_label があれば手首付近に役割を表示."""
     h, w = frame.shape[:2]
     pts = {}
     for idx, lm in landmarks.items():
@@ -38,6 +44,9 @@ def draw_hand_skeleton(
             cv2.line(frame, pts[a], pts[b], color, 1)
     if HandTracker.INDEX_TIP_ID in pts:
         cv2.circle(frame, pts[HandTracker.INDEX_TIP_ID], 6, (0, 0, 255), 2)
+    if role_label and 0 in pts:
+        cv2.putText(frame, role_label, (pts[0][0] + 8, pts[0][1] + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
     return frame
 
 
@@ -63,7 +72,7 @@ def draw_surface_overlay(
         cv2.circle(out, (x, y), 4, color, -1)
         cv2.putText(out, str(i), (x + 5, y - 5), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
     if not calibration.is_ready:
-        cv2.putText(out, "SCALE NOT CALIBRATED - CLICK POSE + push near surface to calibrate",
+        cv2.putText(out, "SCALE NOT CALIBRATED - POINT near surface, then OPEN+FIST control hand",
                     (10, 60), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
         cv2.putText(out, "or press 'z' while pointing at the surface",
                     (10, 85), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 165, 255), 2)
@@ -73,31 +82,32 @@ def draw_surface_overlay(
 def draw_tracking_overlay(
     frame: np.ndarray,
     calibration: SurfaceCalibration | None,
-    landmarks: dict[int, tuple] | None,
+    detected_hands: list[tuple[dict[int, tuple], str]],
     estimation: dict | None,
     state: InteractionState,
-    pose: HandPose,
+    control_pose: HandPose | None,
     fps: float,
     profile_name: str = "",
     hint_text: str = "",
     smoothed_distance_plane_m: float | None = None,
     mode_label: str = "",
     virtual_distance_cm: float | None = None,
-    press_delta_deg: float | None = None,
     debug_metrics: dict | None = None,
 ) -> np.ndarray:
     """追跡情報を重畳.
 
     Args:
-        pose: デバウンス済みの手ポーズ(§7.1)。
-        press_delta_deg: 押し込みの基準角からの偏差(deg)。クリックポーズ中のみ表示。
-        debug_metrics: debug=true 時のポーズ判定生値(各指の直線性・親指開き比)。
+        detected_hands: (landmarks, 役割ラベル) のリスト。ラベルは
+            "POINT" / "CONTROL" / "" (未割り当て)。
+        control_pose: コントロールハンドの確定ポーズ(§7.1)。不在時は None。
+        debug_metrics: debug=true 時の判定生値 {"pointing": {...}|None, "control": {...}|None}。
         virtual_distance_cm: 仮想平面モード時の平面距離(cm). None なら実在平面モード扱い.
     """
     out = frame.copy()
     out = draw_surface_overlay(out, calibration, virtual=virtual_distance_cm is not None)
-    if landmarks is not None:
-        out = draw_hand_skeleton(out, landmarks)
+    for landmarks, role_label in detected_hands:
+        color = ROLE_COLORS.get(role_label, (0, 255, 0))
+        out = draw_hand_skeleton(out, landmarks, color, role_label)
 
     y_offset = 30
     cv2.putText(out, f"Cam: {profile_name}", (10, y_offset),
@@ -122,21 +132,20 @@ def draw_tracking_overlay(
                     (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (200, 200, 200), 1)
         y_offset += 22
 
+    # 距離②③・手幅はポインティングハンド基準(§2)
     if estimation is not None:
         u, v = estimation["tip_image"]
         d_cam = estimation.get("distance_camera_m", 0.0)
         d_plane = estimation.get("distance_plane_m", 0.0)
         state_text = state.name
         pose_text = {
-            HandPose.CLICK_POSE: "CLICK POSE",
-            HandPose.DRAG_POSE: "DRAG POSE",
-        }.get(pose, "NEUTRAL")
+            HandPose.POINTING: "POINTING",
+            HandPose.OPEN: "OPEN",
+            HandPose.FIST: "FIST",
+        }.get(control_pose, "NONE") if control_pose is not None else "NONE"
         color = (0, 0, 255) if state in (InteractionState.CLICK, InteractionState.DRAG) else (0, 255, 255)
         cv2.circle(out, (int(u), int(v)), 8, color, 2)
-        state_line = f"{state_text} | {pose_text}"
-        if press_delta_deg is not None:
-            state_line += f" | push={press_delta_deg:+.1f}deg"
-        cv2.putText(out, state_line, (int(u) + 10, int(v) - 50),
+        cv2.putText(out, f"{state_text} | ctrl={pose_text}", (int(u) + 10, int(v) - 50),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2)
         dist_text = f"d_cam={d_cam*100:.1f}cm d_plane(raw)={d_plane*100:.1f}cm"
         if smoothed_distance_plane_m is not None:
@@ -155,12 +164,14 @@ def draw_tracking_overlay(
     cv2.putText(out, f"FPS: {fps:.1f}", (10, out.shape[0] - 10),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
     if debug_metrics:
-        m = debug_metrics
-        dbg = (f"DBG idx={m.get('index', 0.0):.2f} mid={m.get('middle', 0.0):.2f} "
-               f"rng={m.get('ring', 0.0):.2f} pnk={m.get('pinky', 0.0):.2f} "
-               f"thumb={m.get('thumb', 0.0):.2f}")
         y = out.shape[0] - 35
-        cv2.putText(out, dbg, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 0), 1)
+        for label, key in (("P", "pointing"), ("C", "control")):
+            m = debug_metrics.get(key)
+            if m:
+                dbg = (f"DBG{label} idx={m.get('index', 0.0):.2f} mid={m.get('middle', 0.0):.2f} "
+                       f"rng={m.get('ring', 0.0):.2f} pnk={m.get('pinky', 0.0):.2f}")
+                cv2.putText(out, dbg, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 200, 0), 1)
+                y -= 20
     return out
 
 

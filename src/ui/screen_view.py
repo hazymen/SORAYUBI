@@ -18,6 +18,7 @@ class ScreenView:
         self._ripples: collections.deque = collections.deque()
         self._ripple_id = 0
         self._drag_trail: list[tuple[int, int]] = []
+        self._last_state = InteractionState.IDLE
 
     def _norm_to_pixel(self, nx: float, ny: float) -> tuple[int, int]:
         px = int(np.clip(nx, 0.0, 1.0) * (self.width - 1))
@@ -31,8 +32,13 @@ class ScreenView:
         distance_plane_m: float | None,
         fps: float,
         mode_label: str = "",
+        control_label: str = "",
     ) -> np.ndarray:
-        """平面ビュー画像を生成."""
+        """平面ビュー画像を生成.
+
+        cursor_norm はポインティングハンド基準。ポインティング不在中は None となり、
+        クリック判定キープ中(CLICK/DRAG)は軌跡の追記のみ停止する(§7.3)。
+        """
         canvas = np.zeros((self.height, self.width, 3), dtype=np.uint8)
         margin = 10
         cv2.rectangle(canvas, (margin, margin), (self.width - margin, self.height - margin), (80, 80, 80), 2)
@@ -49,13 +55,15 @@ class ScreenView:
             cv2.circle(canvas, (px, py), 10, color, -1)
             cv2.circle(canvas, (px, py), 14, color, 2)
 
-            if state == InteractionState.CLICK:
+            if state == InteractionState.CLICK and self._last_state != InteractionState.CLICK:
+                # クリック成立(グー確定)時に1回だけ波紋を出す
                 self._ripples.append((self._ripple_id, px, py, 0))
                 self._ripple_id += 1
                 self._drag_trail = [(px, py)]
             elif state == InteractionState.DRAG:
                 self._drag_trail.append((px, py))
                 self._drag_trail = self._drag_trail[-30:]
+        self._last_state = state
 
         # 波紋エフェクト
         new_ripples = []
@@ -75,7 +83,8 @@ class ScreenView:
         state_text = state.name
         d_text = f"d_plane={distance_plane_m*100:.1f}cm" if distance_plane_m is not None else "d_plane=--"
         title = f"{mode_label} | " if mode_label else ""
-        cv2.putText(canvas, f"{title}{state_text} | {d_text}", (15, 30),
+        ctrl_text = f" | ctrl={control_label}" if control_label else ""
+        cv2.putText(canvas, f"{title}{state_text} | {d_text}{ctrl_text}", (15, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         if cursor_norm is not None:
             cv2.putText(canvas, f"x={cursor_norm[0]:.3f} y={cursor_norm[1]:.3f}", (15, 55),
@@ -88,3 +97,4 @@ class ScreenView:
         self._ripples.clear()
         self._ripple_id = 0
         self._drag_trail.clear()
+        self._last_state = InteractionState.IDLE
