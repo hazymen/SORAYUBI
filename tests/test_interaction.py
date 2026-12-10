@@ -180,14 +180,6 @@ def test_is_cursor_enabled_gate():
     assert det.is_cursor_enabled(None) is False
 
 
-def test_is_cursor_enabled_far_side():
-    """仮想平面モード(far_side)のカーソルゲート符号規約(§15.4)."""
-    det = _detector(far_side=True)
-    assert det.is_cursor_enabled(-0.20) is True    # 平面の奥20cm: 有効
-    assert det.is_cursor_enabled(-0.40) is False   # 平面の奥40cm: 無効
-    assert det.is_cursor_enabled(0.03) is True      # 手前側: ゲートは通す
-
-
 def test_reset():
     det = _detector()
     _establish_click(det)

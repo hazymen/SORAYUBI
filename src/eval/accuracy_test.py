@@ -94,7 +94,7 @@ def run_accuracy_test():
             ok, frame = cap.read()
             if not ok:
                 continue
-            canvas = screen_view.render(target, InteractionState.IDLE, None, 0.0)
+            canvas = screen_view.render(target, InteractionState.IDLE, 0.0)
             cv2.putText(canvas, f"Point {idx+1}/{len(grid)}  Press SPACE",
                         (15, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 2)
             cv2.imshow("Accuracy Test", canvas)
@@ -138,7 +138,7 @@ def run_accuracy_test():
                         "distance_plane_m": smoothed_dist,
                         "state": state.name,
                     })
-            canvas = screen_view.render(target, InteractionState.IDLE, None, 0.0)
+            canvas = screen_view.render(target, InteractionState.IDLE, 0.0)
             cv2.putText(canvas, f"Sampling {idx+1}/{len(grid)}...",
                         (15, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
             cv2.imshow("Accuracy Test", canvas)

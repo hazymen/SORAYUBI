@@ -23,13 +23,11 @@ class InteractionDetector:
     def __init__(
         self,
         cursor_enable_m: float,
-        far_side: bool = False,
         drag_start_m: float | None = None,
         plane_size_m: tuple[float, float] | None = None,
     ):
-        # カーソル表示ゲート距離(m)。far_side の符号規約は design.md §15.4
+        # カーソル表示ゲート距離(m)
         self.cursor_enable_m = cursor_enable_m
-        self.far_side = far_side
         # ドラッグ開始移動量(m)と平面実寸。unit モード(スケール未確定)は
         # 実寸不明のため None でドラッグ判定を無効化する(§8)
         self.drag_start_m = drag_start_m
@@ -39,15 +37,10 @@ class InteractionDetector:
         self.click_norm: tuple[float, float] | None = None
 
     def is_cursor_enabled(self, distance_plane_m: float | None) -> bool:
-        """カーソル表示ゲート(far_side の符号規約を反映。状態遷移には非関与).
-
-        実在平面モード: h ≤ cursor_enable_m(平面の手前側).
-        仮想平面モード: −h ≤ cursor_enable_m(平面の奥側の距離).
-        """
+        """カーソル表示ゲート(状態遷移には非関与). h ≤ cursor_enable_m で有効."""
         if distance_plane_m is None:
             return False
-        h = -float(distance_plane_m) if self.far_side else float(distance_plane_m)
-        return h <= self.cursor_enable_m
+        return float(distance_plane_m) <= self.cursor_enable_m
 
     def _moved_beyond_threshold(self, cursor_norm: tuple[float, float]) -> bool:
         """クリック成立位置からの指し位置移動がドラッグ開始閾値を超えたか."""

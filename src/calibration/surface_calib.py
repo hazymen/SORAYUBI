@@ -1,4 +1,4 @@
-"""平面領域の手動指定と指タッチ較正による実スケール化."""
+"""平面領域の4隅指定と指タッチ較正による実スケール化."""
 from __future__ import annotations
 
 import json
@@ -8,7 +8,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from src.calibration.manual_calib import ManualCalibrator
 from src.common import order_points
 
 
@@ -29,15 +28,8 @@ class SurfaceCalibration:
     # 指タッチ較正時の手幅ピクセル（比率ベース距離推定用）
     l_px_at_touch: float = 0.0
     # 指タッチ較正時に推定した手の実幅(m)。0=未推定。
-    # 絶対深度推定(仮想平面モード等)の精度向上に使用する。
+    # 絶対深度推定の精度向上に使用する。
     palm_width_m_est: float = 0.0
-    # タッチ較正が行われた時点の平面距離(m)。0=未記録(現在の平面距離を参照距離とする)。
-    # 仮想平面モードのZキー較正で記録される。比率ベース距離推定の物理的手がかり
-    # (focal×手幅 = タッチ時平面距離×l_px_at_touch)は不変のため、
-    # タッチ後に平面距離を変更(Up/Down)しても z 推定が歪まないようにするのに必要。
-    touch_distance_m: float = 0.0
-    # 単位スケール時の平面サイズ(正方形平面は(1,1)、矩形は実辺長を指定)
-    plane_size_unit: tuple[float, float] = (1.0, 1.0)
     # 派生値
     plane_normal_cam: np.ndarray = field(default_factory=lambda: np.zeros(3))
     plane_distance_unit: float = 0.0
@@ -79,8 +71,8 @@ class SurfaceCalibration:
 
         self.t_real = (self.scale * self.tvec).astype(np.float32)
         self.plane_distance_cam = self.scale * self.plane_distance_unit
-        self.plane_width_m = float(self.scale * self.plane_size_unit[0])
-        self.plane_height_m = float(self.scale * self.plane_size_unit[1])
+        self.plane_width_m = float(self.scale)
+        self.plane_height_m = float(self.scale)
         plane_corners_m = np.array([
             [0, 0], [self.plane_width_m, 0],
             [self.plane_width_m, self.plane_height_m], [0, self.plane_height_m]
@@ -102,7 +94,6 @@ class SurfaceCalibration:
             "corners_image": self.corners_image.tolist(),
             "l_px_at_touch": self.l_px_at_touch,
             "palm_width_m_est": self.palm_width_m_est,
-            "plane_size_unit": [self.plane_size_unit[0], self.plane_size_unit[1]],
         }
 
     @classmethod
@@ -115,7 +106,6 @@ class SurfaceCalibration:
             corners_image=np.array(data["corners_image"], dtype=np.float32),
             l_px_at_touch=float(data.get("l_px_at_touch", 0.0)),
             palm_width_m_est=float(data.get("palm_width_m_est", 0.0)),
-            plane_size_unit=tuple(data.get("plane_size_unit", (1.0, 1.0))),
         )
 
     def save(self, path: Path | str):
@@ -213,19 +203,16 @@ def _solve_unit_pose(
     return rvec, tvec
 
 
-def run_manual_corner_calibration(
-    frame: np.ndarray,
+def calibrate_from_corners(
+    corners_image: np.ndarray,
     K: np.ndarray,
 ) -> SurfaceCalibration:
-    """手動4隅指定 -> 単位スケールの平面較正."""
-    calib_ui = ManualCalibrator()
-    corners = calib_ui.run(frame)
-    if corners is None:
-        raise RuntimeError("Manual calibration cancelled")
-    corners = order_points(corners)
+    """4隅画像座標(TL, TR, BR, BL) -> 単位スケールの平面較正.
 
+    設定ウィンドウ内での4隅クリックから呼び出される.
+    """
+    corners = order_points(corners_image)
     rvec, tvec = _solve_unit_pose(corners, K)
-
     return SurfaceCalibration(
         K=K,
         rvec=rvec,
@@ -267,25 +254,6 @@ def run_finger_touch_calibration(
     return calib
 
 
-def run_full_calibration(
-    frame: np.ndarray,
-    camera_profile=None,
-    K: np.ndarray | None = None,
-) -> SurfaceCalibration:
-    """4隅手動指定のみ. 指タッチ較正は別途 run_finger_touch_calibration で行う.
-
-    Args:
-        frame: 較正用フレーム.
-        camera_profile: FOV から K を構築する場合に指定.
-        K: 既存のカメラ行列. 指定時は camera_profile を無視.
-    """
-    if K is None:
-        if camera_profile is None:
-            raise ValueError("Either camera_profile or K must be provided")
-        K = _build_camera_matrix(camera_profile.width, camera_profile.height, camera_profile.horizontal_fov_deg)
-    return run_manual_corner_calibration(frame, K)
-
-
 def set_scale_from_measured_distance(
     calib: SurfaceCalibration,
     measured_distance_m: float,
@@ -308,64 +276,6 @@ def set_scale_from_measured_distance(
     calib.scale = float(scale)
     calib._update_derived()
     return calib
-
-
-def build_virtual_plane_calibration(
-    K: np.ndarray,
-    image_width: int,
-    image_height: int,
-    distance_m: float,
-) -> SurfaceCalibration:
-    """カメラ正面(光軸に垂直)・指定距離の仮想平面(空中平面)を構築.
-
-    画像全体を平面領域とみなし、指定距離でのFOV一杯のサイズ
-    (幅 = image_width × d / fx, 高さ = image_height × d / fy)とする.
-    正面平行な矩形に対するPnPは反転解の曖昧性があるため、解析的に姿勢を
-    構築する(単位距離1、原点=画像左上隅の光線との交点).
-
-    実在平面の4隅指定・タッチ較正は不要で、距離指定だけで完結する.
-    l_px_at_touch は 0 で返るため、main.py の Z キー仮想平面較正
-    (手の現在距離を平面距離に設定し、同時に l_px_at_touch / touch_distance_m を
-    記録する)を実行するまで、指先〜平面距離は絶対深度モード(手幅仮定)で推定される.
-
-    Args:
-        K: カメラ内部行列.
-        image_width: 画像幅(px).
-        image_height: 画像高さ(px).
-        distance_m: カメラから仮想平面までの垂線距離(絶対値, m).
-
-    Returns:
-        実スケール確定済み(scale>0)の SurfaceCalibration.
-    """
-    if distance_m <= 0:
-        raise ValueError("distance_m must be positive")
-
-    fx = float(K[0, 0])
-    fy = float(K[1, 1])
-    cx = float(K[0, 2])
-    cy = float(K[1, 2])
-    if fx <= 0 or fy <= 0:
-        raise ValueError("Invalid camera matrix focal lengths")
-
-    corners_image = np.array([
-        [0, 0], [image_width, 0],
-        [image_width, image_height], [0, image_height],
-    ], dtype=np.float32)
-
-    # 単位距離1の正面平行平面: 原点(画像左上)は tvec=(−cx/fx, −cy/fy, 1),
-    # 単位サイズは (w/fx, h/fy) [m]. scale = distance_m で実距離になる.
-    rvec = np.zeros(3, dtype=np.float32)
-    tvec = np.array([-cx / fx, -cy / fy, 1.0], dtype=np.float32)
-    plane_size_unit = (image_width / fx, image_height / fy)
-
-    return SurfaceCalibration(
-        K=K,
-        rvec=rvec,
-        tvec=tvec,
-        scale=float(distance_m),
-        corners_image=corners_image,
-        plane_size_unit=plane_size_unit,
-    )
 
 
 def estimate_palm_width_at_touch(

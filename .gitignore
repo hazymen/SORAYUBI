@@ -20,3 +20,12 @@ htmlcov/
 # OS
 .DS_Store
 Thumbs.db
+
+# ビルド成果物 (PyInstaller)
+build/
+dist/
+
+# 実行時生成データ (実機固有の較正結果・評価出力・エラーログ)
+calibration_camera*.json
+eval_output/
+error_log.txt

@@ -9,7 +9,6 @@ from src.calibration.surface_calib import (
     SurfaceCalibration,
     _solve_unit_pose,
     run_finger_touch_calibration,
-    run_full_calibration,
     set_scale_from_measured_distance,
     estimate_palm_width_at_touch,
 )

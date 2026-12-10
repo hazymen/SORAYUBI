@@ -1,4 +1,4 @@
-"""指先の3次元位置推定と3距離算出."""
+"""指先の3次元位置推定と距離算出."""
 from __future__ import annotations
 
 import numpy as np
@@ -154,16 +154,9 @@ class Finger3DEstimator:
             if abs(nv) > 1e-9:
                 t_touch = self.calib.plane_distance_cam / nv
                 # 距離は平面距離に対する手幅比から算出。
-                # z 推定の物理的手がかり(focal×手幅 = タッチ時の平面距離×l_px_at_touch)
-                # は不変のため、タッチ較正時の距離(touch_distance_m)を参照する。
-                # これによりタッチ後に平面距離を変更(仮想平面の Up/Down 等)しても
-                # 深度推定が平面距離に引きずられない。
-                touch_d = (
-                    self.calib.touch_distance_m
-                    if self.calib.touch_distance_m > 0.0
-                    else self.calib.plane_distance_cam
-                )
-                distance_plane = self.calib.plane_distance_cam - touch_d * (self.calib.l_px_at_touch / l_px)
+                # タッチ較正時の物理的手がかり(focal×手幅 = 平面距離×l_px_at_touch)
+                # を参照するため palm_width/focal の誤差に依存しない。
+                distance_plane = self.calib.plane_distance_cam * (1.0 - self.calib.l_px_at_touch / l_px)
                 t_hover = t_touch - distance_plane / nv
                 X_cam = t_hover * ray_dir
                 X_cam = X_cam.astype(np.float32)
@@ -194,16 +187,6 @@ class Finger3DEstimator:
             # 深度・距離計算に使用したフィルタ後の手幅（表示・検証用）
             "l_px_filtered": float(l_px),
         }
-
-    def set_calibration(self, calibration: SurfaceCalibration) -> None:
-        """平面較正を差し替える(実在平面⇔仮想平面のモード切替用).
-
-        手幅フィルタの履歴(画像上の手幅に関する状態)は保持する.
-        """
-        self.calib = calibration
-        self.fx = calibration.K[0, 0]
-        self.fy = calibration.K[1, 1]
-        self.focal = (self.fx + self.fy) / 2.0 if self._use_average_focal else self.fx
 
     def reset(self):
         self._smoothed_l_px = None

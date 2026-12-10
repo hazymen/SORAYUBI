@@ -1,7 +1,7 @@
 # インカメによる遠方平面指差し判定システム設定
 
 # 複数カメラ設定
-# main.py 実行中に 'c' キーで次のカメラに切り替え可能
+# 設定ウィンドウの「カメラ切替」ボタンで次のカメラに切り替え可能
 cameras:
   - id: 0
     name: "Built-in Camera"
@@ -20,15 +20,10 @@ cameras:
 # 起動時に使用するカメラのインデックス (cameras リストの0始まり)
 camera_index: 0
 
-# 平面設定
-surface:
-  # 4隅は手動指定のみ（自動検出は行わない）
-  manual_only: true
-
 # 距離閾値
 distances:
-  cursor_enable_cm: 14.0              # 指〜平面距離がこれ以内ならカーソル表示(表示ゲートのみで判定は距離非依存)
-  calibration_touch_proximity_unit: 0.08 # 実スケール較正前の押し込み較正有効近接: 単位スケール平面距離
+  cursor_enable_cm: 14.0              # 指〜平面距離がこれ以内ならカーソル操作を反映(判定自体は距離非依存)
+  calibration_touch_proximity_unit: 0.08 # 実スケール較正前のクリック較正有効近接: 単位スケール平面距離
   calibration_cursor_enable_unit: 0.20 # 実スケール較正前の仮カーソル表示ゲート: 単位スケール平面距離
   # カメラから平面までの垂線距離を実測して直接スケール設定する場合に指定(cm)。
   # 未指定(0)の場合は指タッチ較正が使用される。
@@ -36,7 +31,7 @@ distances:
   surface_min_cm: 20.0                # 平面〜カメラ距離の有効範囲下限
   surface_max_cm: 400.0               # 平面〜カメラ距離の有効範囲上限
   # 指先深度(絶対深度推定)のクランプ範囲。手幅推定の暴発による
-  # 異常な距離表示(数十m等)を防ぐ。仮想平面モードや較正前の深度に適用。
+  # 異常な距離(数十m等)を防ぐ。較正前の深度に適用。
   depth_min_cm: 5.0
   depth_max_cm: 300.0
 
@@ -67,21 +62,10 @@ gesture:
   # この数以内の再検出ならパー認識/クリックキープの前提を保持する(§7.3)
   control_lost_grace_frames: 3
   # ドラッグ開始移動量閾値(平面実寸cm)。クリック判定キープ中の指し位置移動が
-  # この距離を超えるとドラッグ表示(§8)。スケール未確定時はドラッグ判定無効
+  # この距離を超えるとドラッグ(§8)。スケール未確定時はドラッグ判定無効
   drag_start_cm: 2.5
-  # --- 以下は旧方式(単手: 押し込み/親指開きドラッグ)の設定。使用停止・温存(§7.2) ---
-  thumb_open_ratio: 0.90
-  hold_straightness_threshold: 0.75
-  hold_curl_threshold: 0.85
-  press_on_deg: 81.0
-  press_off_deg: 73.0
-  press_debounce_frames: 3
-  press_release_debounce_frames: 5
-  press_angle_alpha: 0.3
-  press_hold_angle_deg: 60.0
-  press_hold_middle_max_deg: 90.0
 
-# ウィンドウサイズ
+# 設定ウィンドウ内の表示サイズ
 windows:
   camera:
     width: 1280
@@ -89,9 +73,6 @@ windows:
   screen:
     width: 640
     height: 360
-  side:
-    width: 480
-    height: 270
 
 # 平滑化
 smoothing:
@@ -106,32 +87,8 @@ smoothing:
   # EMA を使う場合の平滑化係数（width_filter: "ema" のとき使用）
   width_alpha: 0.3
 
-# インタラクション
-# クリック・ドラッグ判定は両手方式(コントロールハンドのパー/グー + ポインティングハンド)に
-# 集約され、しきい値は gesture.* (control_lost_grace_frames / drag_start_cm)に存在する(design.md §8)。
-
-# 仮想平面(空中平面)モード
-# 'v' キーで実在平面モードと切替。カメラ光軸に垂直な仮想平面を指定距離に配置する。
-# 位置関係は「カメラ → 仮想平面 → 手」となり、手がカメラに近づくほど平面に
-# 近づく判定となる。Z キーで手の現在距離を平面距離に設定できる
-# (実在平面モードの Z 較正値と別に、モードごとに state_path へ自動保存)。
-# クリック・ドラッグ判定は両手ポーズで実在平面モードと完全共通。
-virtual_plane:
-  # デフォルトの仮想平面までの距離(cm)。カメラからの絶対距離で指定。
-  # Z/キー調整した距離は state_path のファイルに自動保存され、次回起動時に引き継がれる。
-  distance_cm: 50
-  # Z/キー調整の範囲と1ステップの変化量(cm)
-  min_cm: 20.0
-  max_cm: 200.0
-  step_cm: 5.0
-  # カーソル表示ゲート: 平面の奥この距離以内に手が近づくとカーソル表示。
-  cursor_enable_cm: 13.0
-  # Z/キー調整した距離の自動保存先(config.yaml は書き換えない)。
-  # Z 較正のタッチ参照(平面距離・手幅px)も同じファイルに保存される。
-  state_path: virtual_plane.json
-
-# デバッグ表示 (Camera View にポーズ判定の生値を表示)
-debug: true
+# デバッグ表示 (カメラ映像にポーズ判定の生値を表示、コンソールに POSEDBG を出力)
+debug: false
 
 # キャリブレーション保存ファイル (カメラIDが自動で付加される)
 calibration_path: calibration.json

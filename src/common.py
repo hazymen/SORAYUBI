@@ -1,12 +1,19 @@
 """プロジェクト共通ユーティリティ."""
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 import yaml
 
-
-ROOT = Path(__file__).resolve().parents[1]
+if getattr(sys, "frozen", False):
+    # PyInstaller 実行時: 読み取り専用データ(config/model)は _MEIPASS、
+    # 書き込み可能領域(較正ファイル等)は exe と同じフォルダ
+    ROOT = Path(sys._MEIPASS)
+    APP_DIR = Path(sys.executable).resolve().parent
+else:
+    ROOT = Path(__file__).resolve().parents[1]
+    APP_DIR = ROOT
 
 
 def load_config(path: Path | str | None = None) -> dict:
@@ -38,16 +45,6 @@ def load_json(path: Path | str) -> dict:
     """JSONファイルを読み込む."""
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
-
-
-def compute_physical_size(diagonal_inch: float, aspect_ratio: float) -> tuple[float, float]:
-    """対角インチとアスペクト比から物理幅・高さ(m)を計算."""
-    inch_to_m = 0.0254
-    diag_m = diagonal_inch * inch_to_m
-    ratio = aspect_ratio
-    height = diag_m / np.sqrt(ratio**2 + 1)
-    width = ratio * height
-    return float(width), float(height)
 
 
 def order_points(pts: np.ndarray) -> np.ndarray:

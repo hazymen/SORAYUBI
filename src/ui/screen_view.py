@@ -1,4 +1,4 @@
-"""仮想平面ビュー."""
+"""ポインティング位置表示ビュー(仮想スクリーン)."""
 from __future__ import annotations
 
 import collections
@@ -29,12 +29,10 @@ class ScreenView:
         self,
         cursor_norm: tuple[float, float] | None,
         state: InteractionState,
-        distance_plane_m: float | None,
         fps: float,
-        mode_label: str = "",
         control_label: str = "",
     ) -> np.ndarray:
-        """平面ビュー画像を生成.
+        """ポインティング位置ビュー画像を生成.
 
         cursor_norm はポインティングハンド基準。ポインティング不在中は None となり、
         クリック判定キープ中(CLICK/DRAG)は軌跡の追記のみ停止する(§7.3)。
@@ -47,10 +45,6 @@ class ScreenView:
             px, py = self._norm_to_pixel(*cursor_norm)
             is_click = state in (InteractionState.CLICK, InteractionState.DRAG)
             color = (0, 0, 255) if is_click else (0, 255, 255)
-
-            if not is_click and distance_plane_m is not None:
-                shadow_offset = int(np.clip(distance_plane_m * 500, 5, 60))
-                cv2.circle(canvas, (px + shadow_offset, py + shadow_offset), 10, (40, 40, 40), -1)
 
             cv2.circle(canvas, (px, py), 10, color, -1)
             cv2.circle(canvas, (px, py), 14, color, 2)
@@ -80,11 +74,8 @@ class ScreenView:
             pts = np.array(self._drag_trail, np.int32).reshape((-1, 1, 2))
             cv2.polylines(canvas, [pts], False, (0, 100, 255), 2)
 
-        state_text = state.name
-        d_text = f"d_plane={distance_plane_m*100:.1f}cm" if distance_plane_m is not None else "d_plane=--"
-        title = f"{mode_label} | " if mode_label else ""
         ctrl_text = f" | ctrl={control_label}" if control_label else ""
-        cv2.putText(canvas, f"{title}{state_text} | {d_text}{ctrl_text}", (15, 30),
+        cv2.putText(canvas, f"{state.name}{ctrl_text}", (15, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
         if cursor_norm is not None:
             cv2.putText(canvas, f"x={cursor_norm[0]:.3f} y={cursor_norm[1]:.3f}", (15, 55),
