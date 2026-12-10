@@ -313,7 +313,11 @@ control_pose is None（観測不能・猶予内）→ 状態保持（楽観ホ�
 
 ## 9. UI仕様（設定ウィンドウ）
 
-### 9.1 設定ウィンドウ（1枚。タイトル「SORAYUBI 設定」、1280×620、`cv2.WINDOW_AUTOSIZE`）
+### 9.1 設定ウィンドウ（1枚。タイトル「SORAYUBI Settings」、1280×620、`cv2.WINDOW_AUTOSIZE`）
+
+タイトルは ASCII のみ（OpenCV HighGUI(Windows) はタイトルを ANSI で扱うため
+日本語タイトルは文字化けし、`FindWindowW` による終了監視も一致しなくなる）。
+ウィンドウ**内**のUIは日本語。
 
 1枚のキャンバス（settings_view.py）に以下を合成する。日本語テキストは PIL の
 TTF レンダリングで描画する（cv2.putText は ASCII のみ対応のため）。

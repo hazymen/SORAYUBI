@@ -1,9 +1,15 @@
 """MediaPipe HandLandmarker ラッパー."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import cv2
+
+# MediaPipe 内部グラフの既知の無害警告(W0000 landmark_projection_calculator 等)の
+# 抑制。import 前に設定する必要がある(効果はビルド依存、無効ならそのまま出る)。
+os.environ.setdefault("GLOG_minloglevel", "2")
+
 import mediapipe as mp
 import numpy as np
 from mediapipe.tasks import python as mp_python

@@ -13,7 +13,9 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-WINDOW_TITLE = "SORAYUBI 設定"
+# ウィンドウタイトルは ASCII のみ。OpenCV HighGUI(Windows) はタイトルを ANSI 扱いするため
+# 日本語タイトルは文字化けし、終了監視の FindWindowW でも一致しなくなる。
+WINDOW_TITLE = "SORAYUBI Settings"
 
 MARGIN = 8
 BAR_HEIGHT = 64

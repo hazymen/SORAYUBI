@@ -215,15 +215,20 @@ def _minimize_settings_window() -> None:
 
 
 def _window_open() -> bool:
-    """設定ウィンドウがまだ存在するか(X ボタンで閉じられたら False)."""
+    """設定ウィンドウがまだ存在するか(X ボタンで閉じられたら False).
+
+    FindWindowW(タイトル一致)を主判定とし、失敗時は WND_PROP_VISIBLE にフォールバックする.
+    """
     try:
         import ctypes
-        return bool(ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE))
+        if ctypes.windll.user32.FindWindowW(None, WINDOW_TITLE):
+            return True
     except Exception:
-        try:
-            return cv2.getWindowProperty(WINDOW_TITLE, cv2.WND_PROP_VISIBLE) >= 1
-        except cv2.error:
-            return False
+        pass
+    try:
+        return cv2.getWindowProperty(WINDOW_TITLE, cv2.WND_PROP_VISIBLE) >= 1
+    except cv2.error:
+        return False
 
 
 def main():
@@ -289,6 +294,7 @@ def main():
     fps_update_time = time.perf_counter()
     calibration_click_reported = False
     was_pointing = False
+    window_seen = False  # 終了判定は「ウィンドウを一度確認できた後」に限定する
 
     operating = False            # 操作反映中
     calib_mode = calibration is None  # 4隅指定モード(起動時に較正がなければ自動で入る)
@@ -347,6 +353,8 @@ def main():
 
     def _stop_operation() -> None:
         nonlocal operating
+        if not operating:
+            return
         operating = False
         pc_controller.stop()
         print("Operation stopped.")
@@ -573,7 +581,9 @@ def main():
             reflect=operating and (clicking or cursor_enabled),
         )
 
-        if not _window_open():
+        if _window_open():
+            window_seen = True
+        elif window_seen:
             break
 
     _stop_operation()
