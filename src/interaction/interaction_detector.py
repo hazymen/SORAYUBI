@@ -13,6 +13,11 @@ class InteractionState(Enum):
     DRAG = auto()
 
 
+def is_cursor_active(state: InteractionState) -> bool:
+    """カーソル連動判定(§8). ARMED/CLICK/DRAG 中は距離に係わらず有効、IDLE では無効."""
+    return state != InteractionState.IDLE
+
+
 class InteractionDetector:
     """コントロールハンドのポーズとポインティングハンドの存在に基づく状態機械(距離非依存).
 

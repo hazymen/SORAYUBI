@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -21,11 +22,15 @@ from src.calibration.surface_calib import (
     run_finger_touch_calibration,
     set_scale_from_measured_distance,
 )
-from src.camera_manager import CameraManager, load_camera_profiles
-from src.interaction.interaction_detector import InteractionDetector, InteractionState
+from src.camera_manager import CameraManager, CameraProfile, load_camera_profiles
+from src.interaction.interaction_detector import (
+    InteractionDetector,
+    InteractionState,
+    is_cursor_active,
+)
 from src.interaction.pc_controller import PCController, PynputMouse
 from src.interaction.smoother import EMASmoother, ScalarEMA
-from src.tracking.capture_thread import CaptureThread
+from src.tracking.capture_thread import CaptureThread, open_camera_with_timeout
 from src.tracking.detect_worker import DetectWorker
 from src.tracking.finger_3d import Finger3DEstimator
 from src.tracking.hand_roles import HandRoleTracker
@@ -258,7 +263,10 @@ def main():
 
     # 撮像・検出はワーカースレッドで実行する(§11.2)。
     # UI(Tk)スレッドは決してブロッキング呼び出しを行わない。
-    capture = CaptureThread(profiles, camera_index)
+    capture = CaptureThread(
+        profiles, camera_index, open_timeout_s=config.get("camera_open_timeout_s", 3.0),
+        open_retry_s=config.get("camera_open_retry_s", 2.0),
+    )
     capture.start()
     detect_worker = DetectWorker(model_path, num_hands)
     detect_worker.start()
@@ -277,6 +285,9 @@ def main():
     detect_restart_s = 15.0    # 停止がこれより続いたらトラッカーを再生成する
     detect_restart_max = 5
     state = InteractionState.IDLE
+    notice: str | None = None   # 一時通知メッセージ(ステータスに約5秒表示)
+    notice_until = 0.0
+    switching = False           # カメラ切替処理中(利用可否確認を含む)
 
     def _rebuild_after_calibration_change() -> None:
         """較正変更後の estimator / interaction 再生成と状態リセット."""
@@ -293,13 +304,66 @@ def main():
         estimator.reset()
         screen_view.reset()
 
-    def _switch_camera() -> None:
-        """次のカメラへ切替. 較正・推定器を切替先用に再構築する."""
+    def _notify(message: str) -> None:
+        """ステータスに一時的な通知を表示する."""
+        nonlocal notice, notice_until
+        notice = message
+        notice_until = time.perf_counter() + 5.0
+
+    def _probe_and_switch(next_index: int, target: CameraProfile) -> None:
+        """切替先カメラの利用可否を確認してから切替を実行する(バックグラウンド).
+
+        未接続カメラへの切替で動作中の撮像を止めないため、切替先が開けることを
+        確認してから実際の切替(UIスレッド)に進む(§11 カメラ切替).
+        """
+        nonlocal switching
+        try:
+            cap, error = open_camera_with_timeout(
+                target, config.get("camera_open_timeout_s", 3.0),
+            )
+            if cap is None:
+                _notify(f"切替先カメラを利用できません: {error}")
+                switching = False
+                return
+            cap.release()
+            # 撮像スレッドの停止を伴う切替はUIスレッドで行う
+            window.after(0, lambda: _finish_switch(next_index))
+        except Exception as e:  # noqa: BLE001
+            _notify(f"カメラ切替に失敗しました: {e}")
+            switching = False
+
+    def _request_camera_switch() -> None:
+        """カメラ切替要求. 切替先の利用可否確認から開始する."""
+        nonlocal switching
+        if switching:
+            return
+        next_index = (camera_manager.index + 1) % len(profiles)
+        if next_index == camera_manager.index:
+            _notify("切り替え先のカメラがありません")
+            return
+        switching = True
+        threading.Thread(
+            target=_probe_and_switch, args=(next_index, profiles[next_index]),
+            daemon=True, name="camera-probe",
+        ).start()
+
+    def _finish_switch(next_index: int) -> None:
+        """利用可能確認済みの切替先へ実際に切り替える(UIスレッド)."""
+        nonlocal switching
+        switching = False
+        _do_switch(next_index)
+
+    def _do_switch(next_index: int) -> None:
+        """カメラを切替. 較正・推定器を切替先用に再構築する."""
         nonlocal capture, detect_worker, calib_path, profile, K, calibration, calib_mode
-        camera_manager.next_camera()
+        camera_manager.switch_to(next_index)
         capture.stop()
         detect_worker.stop()
-        capture = CaptureThread(profiles, camera_manager.index)
+        capture = CaptureThread(
+            profiles, camera_manager.index,
+            open_timeout_s=config.get("camera_open_timeout_s", 3.0),
+            open_retry_s=config.get("camera_open_retry_s", 2.0),
+        )
         capture.start()
         detect_worker = DetectWorker(model_path, num_hands)
         detect_worker.start()
@@ -364,7 +428,7 @@ def main():
             calib_mode = calibration is None
         elif button_id == "camera" and not operating:
             _stop_operation()
-            _switch_camera()
+            _request_camera_switch()
 
     def on_camera_click(u: float, v: float) -> None:
         """判定範囲指定モード中のカメラ映像クリック(Tkスレッド)."""
@@ -384,10 +448,15 @@ def main():
     )
 
     def build_status_lines(ctrl_label: str, stalled: bool) -> list[str]:
+        nonlocal notice
+        if notice is not None and time.perf_counter() >= notice_until:
+            notice = None
         lines: list[str] = [
             f"操作: {'実行中' if operating else '停止中'}",
             f"判定: {state.name}  ctrl={ctrl_label}",
         ]
+        if notice is not None:
+            lines.append(notice)
         if stalled:
             lines.append("検出が停止しています(カメラ/推論の応答待ち)")
         if calib_mode:
@@ -558,18 +627,18 @@ def main():
                 } if debug_enabled else None,
             )
 
-            # カーソル表示: 非操作中(IDLE/ARMED)は距離ゲート準拠、操作中(CLICK/DRAG)は
-            # 距離に係わらず常時表示(§8)。
-            clicking = state in (InteractionState.CLICK, InteractionState.DRAG)
-            render_cursor = cursor_norm if (clicking or cursor_enabled) else None
+            # カーソル表示: ARMED/CLICK/DRAG は距離に係わらず常時表示、IDLE は
+            # 距離ゲート準拠(§8)。
+            active = is_cursor_active(state)
+            render_cursor = cursor_norm if (active or cursor_enabled) else None
             screen_canvas = screen_view.render(render_cursor, state, fps, ctrl_label)
             stalled = False
 
-            # PC操作反映: 操作開始中のみ。非押下時は距離ゲート、押下中(CLICK/DRAG)は
-            # 距離に係わらずカーソルを追従させる(§8)。
+            # PC操作反映: ARMED/CLICK/DRAG は距離に係わらずカーソルを追従させ、
+            # IDLE では反映しない(§8)。
             pc_controller.update(
                 state, cursor_norm,
-                reflect=operating and (clicking or cursor_enabled),
+                reflect=operating and active,
             )
 
         window.update_camera(camera_view, corners if calib_mode else None)

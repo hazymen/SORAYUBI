@@ -23,24 +23,47 @@ MARGIN = 8
 BAR_HEIGHT = 64
 WINDOW_WIDTH = 1280
 RIGHT_COL_WIDTH = 312
+MIN_WINDOW_SIZE = (800, 450)
 
+# 既定レイアウト(リサイズ時は compute_areas が既定の配分比で比例配分する)
 CAMERA_AREA = (MARGIN, MARGIN, WINDOW_WIDTH - RIGHT_COL_WIDTH - 3 * MARGIN, 531)
 SCREEN_AREA = (WINDOW_WIDTH - RIGHT_COL_WIDTH - MARGIN, MARGIN, RIGHT_COL_WIDTH, 175)
 BAR_AREA = (MARGIN, MARGIN + CAMERA_AREA[3] + MARGIN, WINDOW_WIDTH - 2 * MARGIN, BAR_HEIGHT)
 WINDOW_HEIGHT = BAR_AREA[1] + BAR_HEIGHT + MARGIN
+SCREEN_HEIGHT_RATIO = SCREEN_AREA[3] / CAMERA_AREA[3]
+
+
+def compute_areas(win_w: int, win_h: int) -> tuple[tuple, tuple, tuple]:
+    """ウィンドウサイズから各領域を既定の配分比で比例配分する(純粋関数・テスト可能).
+
+    Returns: (camera_area, screen_area, bar_area)。既定サイズ時は各定数と一致する。
+    """
+    content_h = max(1, win_h - MARGIN - MARGIN - BAR_HEIGHT - MARGIN)
+    right_w = max(1, round(win_w * RIGHT_COL_WIDTH / WINDOW_WIDTH))
+    cam_area = (MARGIN, MARGIN, max(1, win_w - right_w - 3 * MARGIN), content_h)
+    screen_area = (
+        win_w - right_w - MARGIN, MARGIN, right_w,
+        max(1, round(content_h * SCREEN_HEIGHT_RATIO)),
+    )
+    bar_area = (MARGIN, MARGIN + cam_area[3] + MARGIN, win_w - 2 * MARGIN, BAR_HEIGHT)
+    return cam_area, screen_area, bar_area
 
 
 class CameraMapper:
     """カメラ映像のアスペクト比維持配置と座標変換(純粋計算・テスト可能)."""
 
     def __init__(self, area_w: int, area_h: int, cam_w: int, cam_h: int):
-        self.area_w = area_w
-        self.area_h = area_h
         self.cam_w = cam_w
         self.cam_h = cam_h
-        self.scale = min(area_w / cam_w, area_h / cam_h)
-        self.dw = int(cam_w * self.scale)
-        self.dh = int(cam_h * self.scale)
+        self.set_area(area_w, area_h)
+
+    def set_area(self, area_w: int, area_h: int) -> None:
+        """表示領域サイズを変更してスケール・配置を再計算する(リサイズ対応)."""
+        self.area_w = area_w
+        self.area_h = area_h
+        self.scale = min(area_w / self.cam_w, area_h / self.cam_h)
+        self.dw = int(self.cam_w * self.scale)
+        self.dh = int(self.cam_h * self.scale)
         self.dx = (area_w - self.dw) // 2
         self.dy = (area_h - self.dh) // 2
 
@@ -79,6 +102,8 @@ def build_button_defs(
             ButtonDef("calib_confirm", "確定", enabled=corners_len == 4),
             ButtonDef("calib_clear", "クリア"),
             ButtonDef("calib_cancel", "キャンセル"),
+            # カメラごとに較正が分かれるため、未較正カメラ切替後も戻れるよう常に表示(§9)
+            ButtonDef("camera", "カメラ切替"),
         ]
     return [
         ButtonDef("calib", "判定範囲指定", enabled=not operating),
@@ -103,7 +128,14 @@ class SettingsWindow:
         self.on_camera_click = on_camera_click  # (u, v) -> None (カメラ座標)
         self.on_close = on_close
 
-        self.mapper = CameraMapper(CAMERA_AREA[2], CAMERA_AREA[3], camera_size[0], camera_size[1])
+        self.camera_area, self.screen_area, self.bar_area = compute_areas(
+            WINDOW_WIDTH, WINDOW_HEIGHT,
+        )
+        self._last_layout_size: tuple[int, int] | None = None
+
+        self.mapper = CameraMapper(
+            self.camera_area[2], self.camera_area[3], camera_size[0], camera_size[1],
+        )
         self._photo_cam: ImageTk.PhotoImage | None = None
         self._photo_screen: ImageTk.PhotoImage | None = None
         self._last_button_key: tuple | None = None
@@ -111,18 +143,19 @@ class SettingsWindow:
         self.root = tk.Tk()
         self.root.title(WINDOW_TITLE)
         self.root.geometry(f"{WINDOW_WIDTH}x{WINDOW_HEIGHT}")
-        self.root.resizable(False, False)
+        self.root.minsize(*MIN_WINDOW_SIZE)
         self.root.configure(bg="#1c1c1c")
-        self.root.protocol("WM_DELETE_WINDOW", on_close)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_delete_request)
+        self.root.bind("<Configure>", self._on_configure)
 
-        ax, ay, aw, ah = CAMERA_AREA
+        ax, ay, aw, ah = self.camera_area
         self.camera_canvas = tk.Canvas(self.root, width=aw, height=ah,
                                        bg="#0a0a0a", highlightthickness=1,
                                        highlightbackground="#5a5a5a")
         self.camera_canvas.place(x=ax, y=ay)
         self.camera_canvas.bind("<Button-1>", self._on_camera_click)
 
-        sx, sy, sw, sh = SCREEN_AREA
+        sx, sy, sw, sh = self.screen_area
         self.screen_canvas = tk.Canvas(self.root, width=sw, height=sh,
                                        bg="#000000", highlightthickness=1,
                                        highlightbackground="#5a5a5a")
@@ -130,10 +163,10 @@ class SettingsWindow:
 
         self.status_label = tk.Label(
             self.root, text="", anchor="nw", justify="left", fg="#e6e6e6",
-            bg="#1c1c1c", font=("Meiryo UI", 10), wraplength=RIGHT_COL_WIDTH - 12)
+            bg="#1c1c1c", font=("Meiryo UI", 10), wraplength=sw - 12)
         self.status_label.place(x=sx + 6, y=sy + sh + 8)
 
-        bx, by, bw, bh = BAR_AREA
+        bx, by, bw, bh = self.bar_area
         self.button_frame = tk.Frame(self.root, bg="#1c1c1c")
         self.button_frame.place(x=bx, y=by + 8)
         self.buttons: dict[str, tk.Button] = {}
@@ -145,6 +178,38 @@ class SettingsWindow:
         uv = self.mapper.to_camera(event.x, event.y)
         if uv is not None:
             self.on_camera_click(uv[0], uv[1])
+
+    def _on_delete_request(self) -> None:
+        """X ボタンによる終了要求. on_close 呼び出し後にメインループを抜ける."""
+        self.on_close()
+        self.close()
+
+    # ---- リサイズ ----
+
+    def _on_configure(self, event) -> None:
+        """ウィンドウリサイズ時に各領域を再配分する(子ウィジェットのイベントは無視)."""
+        if event.widget is not self.root:
+            return
+        win_w, win_h = self.root.winfo_width(), self.root.winfo_height()
+        if win_w <= 1 or win_h <= 1:  # マッピング前の仮サイズは無視
+            return
+        if (win_w, win_h) == self._last_layout_size:
+            return
+        self._last_layout_size = (win_w, win_h)
+        self._apply_layout(win_w, win_h)
+
+    def _apply_layout(self, win_w: int, win_h: int) -> None:
+        """現在のウィンドウサイズに合わせて領域を再配置する."""
+        self.camera_area, self.screen_area, self.bar_area = compute_areas(win_w, win_h)
+        ax, ay, aw, ah = self.camera_area
+        self.mapper.set_area(aw, ah)
+        self.camera_canvas.place_configure(x=ax, y=ay, width=aw, height=ah)
+        sx, sy, sw, sh = self.screen_area
+        self.screen_canvas.place_configure(x=sx, y=sy, width=sw, height=sh)
+        self.status_label.place_configure(x=sx + 6, y=sy + sh + 8)
+        self.status_label.configure(wraplength=max(40, sw - 12))
+        bx, by, bw, _bh = self.bar_area
+        self.button_frame.place_configure(x=bx, y=by + 8, width=bw)
 
     # ---- 更新 ----
 
@@ -173,7 +238,7 @@ class SettingsWindow:
                     self.camera_canvas.create_line(*flat, fill="lime", width=2)
 
     def update_screen(self, screen_bgr: np.ndarray) -> None:
-        sx, sy, sw, sh = SCREEN_AREA
+        sx, sy, sw, sh = self.screen_area
         disp = cv2.resize(screen_bgr, (sw, sh))
         rgb = cv2.cvtColor(disp, cv2.COLOR_BGR2RGB)
         self._photo_screen = ImageTk.PhotoImage(Image.fromarray(rgb))

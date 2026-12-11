@@ -8,8 +8,11 @@ from src.ui.settings_view import (
     SCREEN_AREA,
     BAR_AREA,
     WINDOW_WIDTH,
+    WINDOW_HEIGHT,
+    MIN_WINDOW_SIZE,
     CameraMapper,
     build_button_defs,
+    compute_areas,
 )
 
 
@@ -27,6 +30,25 @@ def test_layout_dimensions():
     assert ax + aw + 8 == sx          # カメラ領域の右隣が画面領域
     assert by == ay + ah + 8          # ボタンバーはカメラ領域の直下
     assert bx + bw == WINDOW_WIDTH - 8
+
+
+def test_compute_areas_default_matches_constants():
+    """既定サイズでは compute_areas が既定レイアウト定数と一致する."""
+    cam, scr, bar = compute_areas(WINDOW_WIDTH, WINDOW_HEIGHT)
+    assert cam == CAMERA_AREA
+    assert scr == SCREEN_AREA
+    assert bar == BAR_AREA
+
+
+def test_compute_areas_min_size_fits():
+    """最小サイズでも各領域が正の寸法でウィンドウ内に収まる(リサイズ対応)."""
+    win_w, win_h = MIN_WINDOW_SIZE
+    cam, scr, bar = compute_areas(win_w, win_h)
+    assert cam[2] >= 1 and cam[3] >= 1
+    assert scr[2] >= 1 and scr[3] >= 1
+    assert cam[0] + cam[2] <= win_w
+    assert scr[0] + scr[2] <= win_w
+    assert bar[1] + bar[3] + 8 <= win_h
 
 
 def test_camera_mapper_roundtrip(mapper: CameraMapper):
@@ -70,10 +92,13 @@ def test_button_defs_operating():
 
 
 def test_button_defs_calib_mode():
-    """4隅指定モード: 確定/クリア/キャンセルに切り替わり、4点未満は確定不可."""
+    """4隅指定モード: 確定/クリア/キャンセル/カメラ切替に切り替わり、4点未満は確定不可."""
     defs = build_button_defs(operating=False, calib_mode=True, corners_len=2, can_start=True)
-    assert [d.id for d in defs] == ["calib_confirm", "calib_clear", "calib_cancel"]
+    assert [d.id for d in defs] == [
+        "calib_confirm", "calib_clear", "calib_cancel", "camera",
+    ]
     assert defs[0].enabled is False
+    assert defs[3].enabled is True
     defs = build_button_defs(operating=False, calib_mode=True, corners_len=4, can_start=True)
     assert defs[0].enabled is True
 

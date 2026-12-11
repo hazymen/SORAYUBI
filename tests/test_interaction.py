@@ -1,7 +1,11 @@
 """インタラクション状態機械の単体テスト(両手方式, design.md §8)."""
 from __future__ import annotations
 
-from src.interaction.interaction_detector import InteractionDetector, InteractionState
+from src.interaction.interaction_detector import (
+    InteractionDetector,
+    InteractionState,
+    is_cursor_active,
+)
 from src.tracking.pose_gesture import HandPose
 
 
@@ -178,6 +182,14 @@ def test_is_cursor_enabled_gate():
     assert det.is_cursor_enabled(0.20) is True
     assert det.is_cursor_enabled(0.40) is False
     assert det.is_cursor_enabled(None) is False
+
+
+def test_is_cursor_active():
+    """ARMED/CLICK/DRAG は距離に係わらずカーソル連動、IDLE は非反映(§8)."""
+    assert is_cursor_active(InteractionState.IDLE) is False
+    assert is_cursor_active(InteractionState.ARMED) is True
+    assert is_cursor_active(InteractionState.CLICK) is True
+    assert is_cursor_active(InteractionState.DRAG) is True
 
 
 def test_reset():
