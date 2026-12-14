@@ -29,3 +29,8 @@ dist/
 calibration_camera*.json
 eval_output/
 error_log.txt
+
+# 開発用ドキュメント (公開リポジトリには含めない)
+AGENT.md
+PLAN.md
+design.md
